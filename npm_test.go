@@ -125,6 +125,21 @@ func TestNPMTarballIndexHoldsOnlyTarballsAndTimes(t *testing.T) {
 	runtime.KeepAlive(doc)
 }
 
+func TestNPMTarballRefusesAPackumentWithAMalformedVersion(t *testing.T) {
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"versions": {"1.0.0": {"dist": {"tarball": "https://registry.example/odd/-/odd-1.0.0.tgz"}}, "1.0.1": {"dist": "oops"}}, "time": {"1.0.0": "2020-01-01T00:00:00Z"}}`))
+	}))
+	t.Cleanup(reg.Close)
+	env := newTestEnv(t, npmUpstream(reg.URL))
+	env.loadAdvisories()
+
+	status, body := env.get("/npm/odd/-/odd-1.0.0.tgz")
+	if status != http.StatusBadGateway {
+		t.Fatalf("status %d, want 502: %s", status, body)
+	}
+	wantContains(t, body, "odd: json: cannot unmarshal string")
+}
+
 // bigPackument is a packument of n versions, each carrying its own 4 KiB
 // readme and description, as a long-lived package's document does.
 func bigPackument(t *testing.T, n int) []byte {
