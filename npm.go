@@ -110,7 +110,7 @@ func (g *gateway) decodePackument(ctx context.Context, up *Upstream, name string
 	dec := json.NewDecoder(resp.Body)
 	dec.UseNumber()
 	if err := dec.Decode(doc); err != nil {
-		return 0, fmt.Errorf("%s: %w", name, err)
+		return 0, fmt.Errorf("%s: %w: %w", name, errUnreadableDocument, err)
 	}
 	return http.StatusOK, nil
 }

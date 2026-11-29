@@ -137,7 +137,7 @@ func TestNPMTarballRefusesAPackumentWithAMalformedVersion(t *testing.T) {
 	if status != http.StatusBadGateway {
 		t.Fatalf("status %d, want 502: %s", status, body)
 	}
-	wantContains(t, body, "odd: json: cannot unmarshal string")
+	wantContains(t, body, "via-maris: odd: upstream answered with a document the gateway cannot read: json: cannot unmarshal string")
 }
 
 // bigPackument is a packument of n versions, each carrying its own 4 KiB

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -118,7 +119,13 @@ func (rt *responseTimes) metrics(w io.Writer) {
 	}
 }
 
+var errUnreadableDocument = errors.New("upstream answered with a document the gateway cannot read")
+
 func upstreamError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errUnreadableDocument) {
+		http.Error(w, "via-maris: "+err.Error(), http.StatusBadGateway)
+		return
+	}
 	http.Error(w, "via-maris: upstream unreachable: "+err.Error(), http.StatusBadGateway)
 }
 
