@@ -371,6 +371,63 @@ func TestGoIndexFirstLoadReadsTheWindowInSlicesWithoutWaitingOnThePoll(t *testin
 	}
 }
 
+func TestGatewayServesOtherEcosystemsWhileTheGoIndexWindowLoads(t *testing.T) {
+	reg := newFakeNPM(t)
+	reg.packages["left-pad"] = map[string]time.Duration{"1.3.0": 1000 * day}
+	f := newFakeGoProxy(t)
+	p := newPagedIndex(t, 7*day+time.Hour, 32*indexPage, time.Second)
+	env := newTestEnv(t, npmUpstream(reg.srv.URL), Upstream{
+		Name: "go", Ecosystem: "Go", URL: f.proxy.URL, Index: p.srv.URL, SumDB: f.sumdb.URL,
+		IndexPoll: Duration{100 * time.Millisecond}, IndexMaxAge: Duration{5 * time.Minute},
+		Hold: Duration{7 * day}, Advisories: "malicious",
+	})
+	if status, body := env.get("/healthz"); status != http.StatusServiceUnavailable {
+		t.Errorf("healthz before the advisory data loaded: %d %q", status, body)
+	}
+
+	env.loadAdvisories()
+	ix := env.g.goIdx["go"]
+	startRun(t, ix)
+	status, body := env.get("/healthz")
+	if status != http.StatusOK || body != "ready, refusing for go index (via-maris dev)\n" {
+		t.Errorf("healthz while the Go index window loads: %d %q", status, body)
+	}
+	if status, body := env.get("/npm/left-pad/-/left-pad-1.3.0.tgz"); status != http.StatusOK {
+		t.Errorf("npm while the Go index window loads: %d %s", status, body)
+	}
+	status, body = env.get("/go/example.com/mod/@v/list")
+	if status != http.StatusServiceUnavailable {
+		t.Errorf("Go while its index window loads: %d %s", status, body)
+	}
+	wantContains(t, body, "the Go index window has not loaded")
+	_, body = env.get("/metrics")
+	wantContains(t, body, `via_maris_ready{part="go index"} 0`, `via_maris_ready{part="npm advisories"} 1`, "via_maris_in_service 1")
+	if why := ix.notReady(); why == "" {
+		t.Fatal("the Go index window loaded before the checks above ran, so they did not test the load")
+	}
+
+	waitLoaded(t, ix, 30*time.Second)
+	if status, body := env.get("/healthz"); status != http.StatusOK || body != "ready (via-maris dev)\n" {
+		t.Errorf("healthz after the Go index window loaded: %d %q", status, body)
+	}
+	_, body = env.get("/metrics")
+	wantContains(t, body, `via_maris_ready{part="go index"} 1`)
+}
+
+func TestGatewayIsOutOfServiceWhenNoUpstreamCanServe(t *testing.T) {
+	reg := newFakeNPM(t)
+	env := newTestEnv(t, npmUpstream(reg.srv.URL))
+	env.loadAdvisories()
+	env.g.db.mu.Lock()
+	env.g.db.eco["npm"].loaded = time.Now().Add(-3 * time.Hour)
+	env.g.db.mu.Unlock()
+	if status, body := env.get("/healthz"); status != http.StatusServiceUnavailable || body != "not ready: npm advisories (via-maris dev)\n" {
+		t.Errorf("healthz: %d %q", status, body)
+	}
+	_, body := env.get("/metrics")
+	wantContains(t, body, `via_maris_ready{part="npm advisories"} 0`, "via_maris_in_service 0")
+}
+
 func TestGoIndexFirstLoadReadsAFailedPageAgain(t *testing.T) {
 	indexRetry = 10 * time.Millisecond
 	t.Cleanup(func() { indexRetry = 5 * time.Second })

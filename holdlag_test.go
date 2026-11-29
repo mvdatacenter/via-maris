@@ -346,7 +346,7 @@ func TestALongerGoHoldNotesTheGatewayStartUp(t *testing.T) {
 		{Ecosystem: "Go", Hold: "168h0m0s", ShortestHold: "96h0m0s"},
 	}}
 	follow(report)
-	wantContains(t, report.Ecosystems[0].Note, "/healthz reports ready")
+	wantContains(t, report.Ecosystems[0].Note, "before it serves Go")
 	if n := report.Ecosystems[1].Note; n != "" {
 		t.Errorf("a shorter Go hold noted %q", n)
 	}

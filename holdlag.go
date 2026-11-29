@@ -591,7 +591,7 @@ func follow(report *HoldLagReport) {
 		case e.Ecosystem == "Go" && e.ShortestHold != "":
 			shortest, _ := time.ParseDuration(e.ShortestHold)
 			if hold, _ := time.ParseDuration(e.Hold); shortest > hold {
-				note = "a longer Go hold lengthens the index window the gateway reads before /healthz reports ready, so measure that start-up before moving it"
+				note = "a longer Go hold lengthens the index window the gateway reads before it serves Go, so measure that start-up before moving it"
 			}
 		}
 		if note != "" && e.Note != "" {

@@ -168,31 +168,70 @@ func (g *gateway) notReady() []string {
 	if g.recordsBehind() != "" {
 		out = append(out, "records")
 	}
-	if g.byName != nil {
-		if _, err := g.byName.certs.current(); err != nil {
-			out = append(out, "tls certificate")
-		}
-		if g.byName.npm != nil {
-			if _, err := g.byName.npm.certs.current(); err != nil {
-				out = append(out, "npm tls certificate")
-			}
-		}
-		if g.byName.maven != nil {
-			if _, err := g.byName.maven.certs.current(); err != nil {
-				out = append(out, "maven tls certificate")
-			}
-		}
-	}
+	out = append(out, g.certificatesNotLoaded()...)
 	sort.Strings(out)
 	return out
 }
 
-func (g *gateway) healthz(w http.ResponseWriter, r *http.Request) {
-	if stale := g.notReady(); len(stale) > 0 {
-		http.Error(w, "not ready: "+strings.Join(stale, ", ")+" (via-maris "+version+")", http.StatusServiceUnavailable)
-		return
+func (g *gateway) certificatesNotLoaded() []string {
+	if g.byName == nil {
+		return nil
 	}
-	fmt.Fprintf(w, "ready (via-maris %s)\n", version)
+	var out []string
+	if _, err := g.byName.certs.current(); err != nil {
+		out = append(out, "tls certificate")
+	}
+	if g.byName.npm != nil {
+		if _, err := g.byName.npm.certs.current(); err != nil {
+			out = append(out, "npm tls certificate")
+		}
+	}
+	if g.byName.maven != nil {
+		if _, err := g.byName.maven.certs.current(); err != nil {
+			out = append(out, "maven tls certificate")
+		}
+	}
+	return out
+}
+
+func (g *gateway) outOfService() bool {
+	if g.recordsBehind() != "" {
+		return true
+	}
+	for _, eco := range g.ecosystems {
+		if _, loaded := g.db.age(eco); !loaded {
+			return true
+		}
+	}
+	if len(g.certificatesNotLoaded()) > 0 {
+		return true
+	}
+	for i := range g.cfg.Upstreams {
+		up := &g.cfg.Upstreams[i]
+		if !up.checked() {
+			return false
+		}
+		if g.advisoriesUnusable(up.Ecosystem) != "" {
+			continue
+		}
+		if ix := g.goIdx[up.Name]; ix != nil && ix.notReady() != "" {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func (g *gateway) healthz(w http.ResponseWriter, r *http.Request) {
+	stale := g.notReady()
+	switch {
+	case len(stale) > 0 && g.outOfService():
+		http.Error(w, "not ready: "+strings.Join(stale, ", ")+" (via-maris "+version+")", http.StatusServiceUnavailable)
+	case len(stale) > 0:
+		fmt.Fprintf(w, "ready, refusing for %s (via-maris %s)\n", strings.Join(stale, ", "), version)
+	default:
+		fmt.Fprintf(w, "ready (via-maris %s)\n", version)
+	}
 }
 
 func (g *gateway) metrics(w http.ResponseWriter, r *http.Request) {
@@ -211,6 +250,22 @@ func (g *gateway) metrics(w http.ResponseWriter, r *http.Request) {
 	for name, ix := range g.goIdx {
 		fmt.Fprintf(w, "via_maris_go_index_lag_seconds{upstream=%q} %d\n", name, int(ix.lag().Seconds()))
 	}
+	stale := map[string]bool{}
+	for _, part := range g.notReady() {
+		stale[part] = true
+	}
+	parts := []string{}
+	for _, eco := range g.ecosystems {
+		parts = append(parts, eco+" advisories")
+	}
+	for name := range g.goIdx {
+		parts = append(parts, name+" index")
+	}
+	sort.Strings(parts)
+	for _, part := range parts {
+		fmt.Fprintf(w, "via_maris_ready{part=%q} %d\n", part, boolGauge(!stale[part]))
+	}
+	fmt.Fprintf(w, "via_maris_in_service %d\n", boolGauge(len(stale) == 0 || !g.outOfService()))
 	age, n, ok := g.inUse.age()
 	if !ok {
 		age = -time.Second
@@ -240,6 +295,13 @@ func (g *gateway) metrics(w http.ResponseWriter, r *http.Request) {
 	}
 	g.stations.metrics(w)
 	g.upstream.metrics(w)
+}
+
+func boolGauge(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func unixOrZero(t time.Time) int64 {
