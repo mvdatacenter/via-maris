@@ -120,6 +120,7 @@ func TestConfigRefusals(t *testing.T) {
 		{"pypi without files", func(c map[string]any) { delete(upstreamAt(c, 1), "files") }, "upstream pypi: files must be"},
 		{"go without sumdb", func(c map[string]any) { delete(upstreamAt(c, 2), "sumdb") }, "upstream go: sumdb must be"},
 		{"go index bound below poll", func(c map[string]any) { upstreamAt(c, 2)["indexMaxAge"] = "30s" }, "indexMaxAge must exceed"},
+		{"go index snapshot relative", func(c map[string]any) { upstreamAt(c, 2)["indexSnapshot"] = "go-index.gz" }, "indexSnapshot must be an absolute path"},
 		{"apt with advisories", func(c map[string]any) { upstreamAt(c, 3)["advisories"] = "malicious" }, "held by its snapshot date alone"},
 		{"hosts on npm", func(c map[string]any) { upstreamAt(c, 0)["hosts"] = []any{"registry.npmjs.org"} }, "only an apt upstream is served by host name"},
 		{"apt host with a port", func(c map[string]any) { upstreamAt(c, 3)["hosts"] = []any{"archive.ubuntu.com:80"} }, `host "archive.ubuntu.com:80" is not a lower-case DNS name, or is repeated`},

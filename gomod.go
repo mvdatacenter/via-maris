@@ -34,6 +34,8 @@ type goIndex struct {
 	polled time.Time // the last poll that read the index to its head
 	loaded bool      // the window has been read to the index head once
 	want   map[string]bool
+
+	snapshot string
 }
 
 func newGoIndex(up *Upstream, client *http.Client) *goIndex {
@@ -44,6 +46,8 @@ func newGoIndex(up *Upstream, client *http.Client) *goIndex {
 		poll:   up.IndexPoll.Duration,
 		maxAge: up.IndexMaxAge.Duration,
 		seen:   map[string]time.Time{},
+
+		snapshot: up.IndexSnapshot,
 	}
 }
 
@@ -82,23 +86,42 @@ func (ix *goIndex) windowStart() time.Time {
 }
 
 func (ix *goIndex) read(ctx context.Context) error {
+	ix.mu.RLock()
+	from := ix.last
+	ix.mu.RUnlock()
+	last, err := ix.readRange(ctx, from, time.Time{})
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if last.After(ix.last) {
+		ix.last = last
+	}
+	if err != nil {
+		return err
+	}
+	ix.loaded = true
+	ix.polled = time.Now()
+	return nil
+}
+
+// readRange returns the newest timestamp read even on an error, so a caller
+// can go on from there.
+func (ix *goIndex) readRange(ctx context.Context, from, until time.Time) (time.Time, error) {
+	last := from
 	for {
-		ix.mu.RLock()
-		from := ix.last
-		ix.mu.RUnlock()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/index?limit=%d&since=%s", ix.base, indexPage, url.QueryEscape(from.UTC().Format(time.RFC3339Nano))), nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/index?limit=%d&since=%s", ix.base, indexPage, url.QueryEscape(last.UTC().Format(time.RFC3339Nano))), nil)
 		if err != nil {
-			return err
+			return last, err
 		}
 		resp, err := ix.client.Do(req)
 		if err != nil {
-			return err
+			return last, err
 		}
 		if resp.StatusCode != http.StatusOK {
 			resp.Body.Close()
-			return fmt.Errorf("GET %s: %s", req.URL, resp.Status)
+			return last, fmt.Errorf("GET %s: %s", req.URL, resp.Status)
 		}
 		n := 0
+		pageLast := last
 		sc := bufio.NewScanner(resp.Body)
 		ix.mu.Lock()
 		for sc.Scan() {
@@ -114,24 +137,90 @@ func (ix *goIndex) read(ctx context.Context) error {
 			if t, ok := ix.seen[k]; (!ok || e.Timestamp.Before(t)) && (ix.want == nil || ix.want[k]) {
 				ix.seen[k] = e.Timestamp
 			}
-			if e.Timestamp.After(ix.last) {
-				ix.last = e.Timestamp
+			if e.Timestamp.After(pageLast) {
+				pageLast = e.Timestamp
 			}
 		}
 		ix.mu.Unlock()
 		err = sc.Err()
 		resp.Body.Close()
 		if err != nil {
-			return err
+			return last, err
 		}
-		if n < indexPage {
-			ix.mu.Lock()
-			ix.loaded = true
-			ix.polled = time.Now()
-			ix.mu.Unlock()
-			return nil
+		last = pageLast
+		if n < indexPage || (!until.IsZero() && !last.Before(until)) {
+			return last, nil
 		}
 	}
+}
+
+// One reader took 14 minutes to read a 169-hour window from index.golang.org,
+// and four took under five with no request refused; eight drew 429s.
+const indexReaders = 4
+
+var indexRetry = 5 * time.Second
+
+const indexRetryMax = time.Minute
+
+func (ix *goIndex) load(ctx context.Context, now time.Time) error {
+	ix.mu.RLock()
+	since, window := ix.last, now.Sub(ix.since)
+	ix.mu.RUnlock()
+	readers := 1
+	if share := window / indexReaders; share > 0 {
+		readers = min(indexReaders, int(now.Sub(since)/share)+1)
+	}
+	step := now.Sub(since) / time.Duration(readers)
+	if step <= 0 {
+		readers, step = 1, 0
+	}
+	heads := make([]time.Time, readers)
+	var wg sync.WaitGroup
+	for i := range readers {
+		from := since.Add(time.Duration(i) * step)
+		var until time.Time
+		if i < readers-1 {
+			until = since.Add(time.Duration(i+1) * step)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			wait := indexRetry
+			for {
+				last, err := ix.readRange(ctx, from, until)
+				if err == nil {
+					heads[i] = last
+					return
+				}
+				if last.After(from) {
+					wait = indexRetry
+				}
+				from = last
+				if ctx.Err() != nil {
+					return
+				}
+				log.Printf("go index: slice %d of %d: %v; reading again from %s in %s", i+1, readers, err, from.UTC().Format(time.RFC3339), wait)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(wait):
+				}
+				wait = min(2*wait, indexRetryMax)
+			}
+		}()
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if head := heads[readers-1]; head.After(ix.last) {
+		ix.last = head
+	}
+	ix.loaded = true
+	ix.polled = time.Now()
+	return nil
 }
 
 func (ix *goIndex) begin(now time.Time) {
@@ -158,17 +247,37 @@ func (ix *goIndex) trim(now time.Time) {
 func (ix *goIndex) run(ctx context.Context, name string) {
 	start := time.Now()
 	ix.begin(start)
-	logged := false
+	from := "its start"
+	if ix.snapshot != "" {
+		ok, err := ix.restore()
+		switch {
+		case err != nil:
+			log.Printf("go index %s: snapshot not used: %v", name, err)
+		case ok:
+			ix.mu.RLock()
+			from = fmt.Sprintf("the snapshot's %d versions to %s", len(ix.seen), ix.last.UTC().Format(time.RFC3339))
+			ix.mu.RUnlock()
+		}
+	}
+	if ix.load(ctx, start) != nil {
+		return
+	}
+	ix.mu.RLock()
+	log.Printf("go index %s: %d versions first served since %s, read from %s, loaded in %s", name, len(ix.seen), ix.since.UTC().Format(time.RFC3339), from, time.Since(start).Round(time.Millisecond))
+	ix.mu.RUnlock()
+	var written time.Time
 	every(ctx, ix.poll, func(ctx context.Context) {
 		if err := ix.read(ctx); err != nil {
 			log.Printf("go index %s: %v", name, err)
-		} else if !logged {
-			logged = true
-			ix.mu.RLock()
-			log.Printf("go index %s: %d versions first served since %s, loaded in %s", name, len(ix.seen), ix.since.UTC().Format(time.RFC3339), time.Since(start).Round(time.Millisecond))
-			ix.mu.RUnlock()
 		}
 		ix.trim(time.Now())
+		if ix.snapshot != "" && time.Since(written) >= snapshotEvery {
+			if err := ix.writeSnapshot(); err != nil {
+				log.Printf("go index %s: snapshot: %v", name, err)
+			} else {
+				written = time.Now()
+			}
+		}
 	})
 }
 

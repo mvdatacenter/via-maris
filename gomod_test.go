@@ -6,7 +6,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -204,5 +210,240 @@ func TestModuleEscaping(t *testing.T) {
 	}
 	if got := escapeVersion("v1.0.0-RC1"); got != "v1.0.0-!r!c1" {
 		t.Errorf("escapeVersion: %q", got)
+	}
+}
+
+type pagedIndex struct {
+	srv      *httptest.Server
+	mu       sync.Mutex
+	entries  []time.Time
+	requests atomic.Int64
+	fail     map[int64]bool
+
+	gather      int64
+	gathered    chan struct{}
+	inFlight    atomic.Int64
+	maxInFlight atomic.Int64
+	cut         atomic.Int64
+}
+
+func newPagedIndex(t *testing.T, window time.Duration, n int, delay time.Duration) *pagedIndex {
+	p := &pagedIndex{fail: map[int64]bool{}, gathered: make(chan struct{})}
+	now := time.Now()
+	for i := range n {
+		p.entries = append(p.entries, now.Add(-window+window/time.Duration(n+1)*time.Duration(i+1)))
+	}
+	p.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := p.requests.Add(1)
+		if p.fail[n] {
+			http.Error(w, "unavailable", http.StatusInternalServerError)
+			return
+		}
+		live := p.inFlight.Add(1)
+		defer p.inFlight.Add(-1)
+		for seen := p.maxInFlight.Load(); live > seen && !p.maxInFlight.CompareAndSwap(seen, live); seen = p.maxInFlight.Load() {
+		}
+		since, _ := time.Parse(time.RFC3339Nano, r.URL.Query().Get("since"))
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		p.mu.Lock()
+		i := sort.Search(len(p.entries), func(i int) bool { return !p.entries[i].Before(since) })
+		page := p.entries[i:min(len(p.entries), i+limit)]
+		p.mu.Unlock()
+		if len(page) == limit {
+			if n <= p.gather {
+				if live == p.gather {
+					close(p.gathered)
+				}
+				select {
+				case <-p.gathered:
+				case <-time.After(10 * time.Second):
+				case <-r.Context().Done():
+					p.cut.Add(1)
+					return
+				}
+			}
+			select {
+			case <-time.After(delay):
+			case <-r.Context().Done():
+				p.cut.Add(1)
+				return
+			}
+		}
+		for j, at := range page {
+			json.NewEncoder(w).Encode(map[string]any{"Path": fmt.Sprintf("example.com/m%d", i+j), "Version": "v1.0.0", "Timestamp": at})
+		}
+	}))
+	t.Cleanup(p.srv.Close)
+	return p
+}
+
+func (p *pagedIndex) add(n int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	for i := range n {
+		p.entries = append(p.entries, now.Add(time.Duration(i+1)*time.Microsecond))
+	}
+}
+
+func (p *pagedIndex) checkLoaded(t *testing.T, ix *goIndex) {
+	t.Helper()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	if len(ix.seen) != len(p.entries) {
+		t.Errorf("loaded %d versions, want all %d", len(ix.seen), len(p.entries))
+	}
+	for j, at := range p.entries {
+		if got := ix.seen[fmt.Sprintf("example.com/m%d@v1.0.0", j)]; !got.Equal(at) {
+			t.Fatalf("version %d first served %s, want %s", j, got, at)
+		}
+	}
+}
+
+func pagedGoIndex(p *pagedIndex, poll time.Duration) *goIndex {
+	return newGoIndex(&Upstream{Index: p.srv.URL, Hold: Duration{7 * day}, IndexPoll: Duration{poll}, IndexMaxAge: Duration{time.Hour}}, http.DefaultClient)
+}
+
+func startRun(t *testing.T, ix *goIndex) (stop func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { ix.run(ctx, "go"); close(done) }()
+	stop = func() { cancel(); <-done }
+	t.Cleanup(stop)
+	return stop
+}
+
+func runUntilLoaded(t *testing.T, ix *goIndex) {
+	t.Helper()
+	stop := startRun(t, ix)
+	waitLoaded(t, ix, 10*time.Second)
+	for deadline := time.Now().Add(5 * time.Second); ix.snapshot != ""; time.Sleep(5 * time.Millisecond) {
+		if _, err := os.Stat(ix.snapshot); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no snapshot written after the window loaded")
+		}
+	}
+	stop()
+}
+
+func waitLoaded(t *testing.T, ix *goIndex, within time.Duration) time.Duration {
+	t.Helper()
+	start := time.Now()
+	for ix.notReady() != "" {
+		if time.Since(start) > within {
+			t.Fatalf("the Go index window had not loaded after %s: %s", within, ix.notReady())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return time.Since(start)
+}
+
+// A full page here takes longer than the poll, as a page of the real index
+// did against a minute's poll on a slow link, so a load cut into poll-length
+// attempts has its requests cut off. A poll after the load reads a part page
+// at the head, which is answered at once. The first indexReaders requests
+// wait for each other, so a serial load never reaches indexReaders in flight.
+func TestGoIndexFirstLoadReadsTheWindowInSlicesWithoutWaitingOnThePoll(t *testing.T) {
+	p := newPagedIndex(t, 7*day+time.Hour, 32*indexPage, 150*time.Millisecond)
+	p.gather = indexReaders
+	ix := pagedGoIndex(p, 100*time.Millisecond)
+	startRun(t, ix)
+	for deadline := time.Now().Add(30 * time.Second); ix.notReady() != "" && p.cut.Load() == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the Go index window had not loaded after 30s: %s", ix.notReady())
+		}
+	}
+	if n := p.cut.Load(); n > 0 {
+		t.Fatalf("%d index requests cut off before their page was answered", n)
+	}
+	if got := p.maxInFlight.Load(); got != indexReaders {
+		t.Errorf("%d index requests in flight at most, want %d", got, indexReaders)
+	}
+	p.checkLoaded(t, ix)
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	if !ix.last.Equal(p.entries[len(p.entries)-1]) {
+		t.Errorf("last %s, want the index head %s", ix.last, p.entries[len(p.entries)-1])
+	}
+}
+
+func TestGoIndexFirstLoadReadsAFailedPageAgain(t *testing.T) {
+	indexRetry = 10 * time.Millisecond
+	t.Cleanup(func() { indexRetry = 5 * time.Second })
+	p := newPagedIndex(t, 7*day+time.Hour, 4*indexPage, 0)
+	p.fail[3] = true
+	p.fail[7] = true
+	ix := pagedGoIndex(p, time.Minute)
+	startRun(t, ix)
+	waitLoaded(t, ix, 5*time.Second)
+	ix.mu.RLock()
+	n := len(ix.seen)
+	ix.mu.RUnlock()
+	if n != len(p.entries) {
+		t.Errorf("loaded %d versions, want all %d", n, len(p.entries))
+	}
+	// Each slice reads one page to pass its end, the last one more to reach
+	// the head; the two failures cost one request each.
+	if got, most := p.requests.Load(), int64(2*indexReaders+2+4); got > most {
+		t.Errorf("%d index requests, want at most %d: a failure restarted the load", got, most)
+	}
+}
+
+func TestGoIndexRestartReadsOnFromTheSnapshot(t *testing.T) {
+	p := newPagedIndex(t, 7*day+time.Hour, 6*indexPage, 0)
+	snapshot := filepath.Join(t.TempDir(), "go-index.gz")
+	first := pagedGoIndex(p, time.Minute)
+	first.snapshot = snapshot
+	runUntilLoaded(t, first)
+
+	p.add(10)
+	p.requests.Store(0)
+	again := pagedGoIndex(p, time.Minute)
+	again.snapshot = snapshot
+	runUntilLoaded(t, again)
+	p.checkLoaded(t, again)
+	if got := p.requests.Load(); got > 2 {
+		t.Errorf("%d index requests after the restart, want the one or two pages since the snapshot", got)
+	}
+}
+
+func TestGoIndexSnapshotNotCoveringTheWindowIsNotUsed(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		spoil func(t *testing.T, path string)
+	}{
+		{"cut short", func(t *testing.T, path string) {
+			b, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			os.WriteFile(path, b[:len(b)/2], 0o644)
+		}},
+		{"a shorter hold", func(t *testing.T, path string) {}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPagedIndex(t, 7*day+time.Hour, 3*indexPage, 0)
+			snapshot := filepath.Join(t.TempDir(), "go-index.gz")
+			first := pagedGoIndex(p, time.Minute)
+			first.snapshot = snapshot
+			if tc.name == "a shorter hold" {
+				first.hold = 3 * day
+			}
+			runUntilLoaded(t, first)
+			tc.spoil(t, snapshot)
+
+			p.requests.Store(0)
+			again := pagedGoIndex(p, time.Minute)
+			again.snapshot = snapshot
+			runUntilLoaded(t, again)
+			p.checkLoaded(t, again)
+			if got := p.requests.Load(); got < 3 {
+				t.Errorf("%d index requests, want the whole window read again", got)
+			}
+		})
 	}
 }
