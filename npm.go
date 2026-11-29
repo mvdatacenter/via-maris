@@ -93,21 +93,26 @@ func (g *gateway) npmForward(w http.ResponseWriter, r *http.Request, up *Upstrea
 // packument fetches a package's full document, which alone carries the
 // publication times the check needs.
 func (g *gateway) packument(ctx context.Context, up *Upstream, name string) (map[string]any, int, error) {
+	var doc map[string]any
+	status, err := g.decodePackument(ctx, up, name, &doc)
+	return doc, status, err
+}
+
+func (g *gateway) decodePackument(ctx context.Context, up *Upstream, name string, doc any) (int, error) {
 	resp, err := g.fetch(ctx, up.URL+"/"+url.PathEscape(name), "application/json")
 	if err != nil {
-		return nil, 0, err
+		return 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, resp.StatusCode, nil
+		return resp.StatusCode, nil
 	}
-	var doc map[string]any
 	dec := json.NewDecoder(resp.Body)
 	dec.UseNumber()
-	if err := dec.Decode(&doc); err != nil {
-		return nil, 0, fmt.Errorf("%s: %w", name, err)
+	if err := dec.Decode(doc); err != nil {
+		return 0, fmt.Errorf("%s: %w", name, err)
 	}
-	return doc, http.StatusOK, nil
+	return http.StatusOK, nil
 }
 
 // npmTarballIndex is the part of a packument a tarball request reads. Tarball
@@ -121,24 +126,6 @@ type npmTarballIndex struct {
 			Tarball string `json:"tarball"`
 		} `json:"dist"`
 	} `json:"versions"`
-}
-
-// tarballIndex fetches a package's full document, as packument does, keeping
-// only the tarball URLs and publication times.
-func (g *gateway) tarballIndex(ctx context.Context, up *Upstream, name string) (npmTarballIndex, int, error) {
-	var doc npmTarballIndex
-	resp, err := g.fetch(ctx, up.URL+"/"+url.PathEscape(name), "application/json")
-	if err != nil {
-		return doc, 0, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return doc, resp.StatusCode, nil
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
-		return doc, 0, fmt.Errorf("%s: %w", name, err)
-	}
-	return doc, http.StatusOK, nil
 }
 
 func npmPublished(doc map[string]any, version string) time.Time {
@@ -220,7 +207,8 @@ func highestSemverBelow(vs []string, ceiling string, releaseOnly bool) string {
 // checking that version. A lockfile names the tarball directly, so this is
 // where a pinned install is refused.
 func (g *gateway) npmTarball(w http.ResponseWriter, r *http.Request, up *Upstream, name, file string) {
-	doc, status, err := g.tarballIndex(r.Context(), up, name)
+	var doc npmTarballIndex
+	status, err := g.decodePackument(r.Context(), up, name, &doc)
 	if err != nil {
 		upstreamError(w, err)
 		return

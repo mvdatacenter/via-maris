@@ -106,11 +106,12 @@ func TestNPMTarballIndexHoldsOnlyTarballsAndTimes(t *testing.T) {
 	env := newTestEnv(t, npmUpstream(reg.URL))
 	up := npmUpstream(reg.URL)
 
+	var doc npmTarballIndex
 	before := liveHeap()
-	doc, status, err := env.g.tarballIndex(context.Background(), &up, "big")
+	status, err := env.g.decodePackument(context.Background(), &up, "big", &doc)
 	held := liveHeap() - before
 	if err != nil || status != http.StatusOK {
-		t.Fatalf("tarballIndex: %d %v", status, err)
+		t.Fatalf("decodePackument: %d %v", status, err)
 	}
 	if got := doc.Versions["1.0.7"].Dist.Tarball; got != "https://registry.example/big/-/big-1.0.7.tgz" {
 		t.Errorf("tarball %q", got)
