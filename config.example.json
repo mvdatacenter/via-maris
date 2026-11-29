@@ -62,6 +62,7 @@
       "sumdb": "https://sum.golang.org",
       "indexPoll": "1m",
       "indexMaxAge": "5m",
+      "indexSnapshot": "/var/cache/via-maris/go-index.gz",
       "hold": "168h",
       "advisories": "malicious"
     },
