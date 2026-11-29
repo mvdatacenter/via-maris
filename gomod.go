@@ -160,6 +160,8 @@ const indexReaders = 4
 
 var indexRetry = 5 * time.Second
 
+const indexRetryMax = time.Minute
+
 func (ix *goIndex) load(ctx context.Context, now time.Time) error {
 	ix.mu.RLock()
 	since, window := ix.last, now.Sub(ix.since)
@@ -183,22 +185,27 @@ func (ix *goIndex) load(ctx context.Context, now time.Time) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			wait := indexRetry
 			for {
 				last, err := ix.readRange(ctx, from, until)
 				if err == nil {
 					heads[i] = last
 					return
 				}
+				if last.After(from) {
+					wait = indexRetry
+				}
 				from = last
 				if ctx.Err() != nil {
 					return
 				}
-				log.Printf("go index: slice %d of %d: %v; reading again from %s", i+1, readers, err, from.UTC().Format(time.RFC3339))
+				log.Printf("go index: slice %d of %d: %v; reading again from %s in %s", i+1, readers, err, from.UTC().Format(time.RFC3339), wait)
 				select {
 				case <-ctx.Done():
 					return
-				case <-time.After(indexRetry):
+				case <-time.After(wait):
 				}
+				wait = min(2*wait, indexRetryMax)
 			}
 		}()
 	}

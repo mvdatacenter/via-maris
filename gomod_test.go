@@ -219,20 +219,48 @@ type pagedIndex struct {
 	entries  []time.Time
 	requests atomic.Int64
 	fail     map[int64]bool
+
+	gather      int64
+	gathered    chan struct{}
+	inFlight    atomic.Int64
+	maxInFlight atomic.Int64
+	cut         atomic.Int64
 }
 
 func newPagedIndex(t *testing.T, window time.Duration, n int, delay time.Duration) *pagedIndex {
-	p := &pagedIndex{fail: map[int64]bool{}}
+	p := &pagedIndex{fail: map[int64]bool{}, gathered: make(chan struct{})}
 	now := time.Now()
 	for i := range n {
 		p.entries = append(p.entries, now.Add(-window+window/time.Duration(n+1)*time.Duration(i+1)))
 	}
 	p.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if p.fail[p.requests.Add(1)] {
+		n := p.requests.Add(1)
+		if p.fail[n] {
 			http.Error(w, "unavailable", http.StatusInternalServerError)
 			return
 		}
-		time.Sleep(delay)
+		live := p.inFlight.Add(1)
+		defer p.inFlight.Add(-1)
+		for seen := p.maxInFlight.Load(); live > seen && !p.maxInFlight.CompareAndSwap(seen, live); seen = p.maxInFlight.Load() {
+		}
+		if n <= p.gather {
+			if live == p.gather {
+				close(p.gathered)
+			}
+			select {
+			case <-p.gathered:
+			case <-time.After(10 * time.Second):
+			case <-r.Context().Done():
+				p.cut.Add(1)
+				return
+			}
+		}
+		select {
+		case <-time.After(delay):
+		case <-r.Context().Done():
+			p.cut.Add(1)
+			return
+		}
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		since, _ := time.Parse(time.RFC3339Nano, r.URL.Query().Get("since"))
@@ -305,27 +333,31 @@ func waitLoaded(t *testing.T, ix *goIndex, within time.Duration) time.Duration {
 	return time.Since(start)
 }
 
-// The first load is not cut into poll-length attempts with a poll's sleep
-// between them, and reads the window in slices at once. Here a page takes
-// longer than the poll, as a page of the real index did against a minute's
-// poll on a slow link: thirty-two such pages load in a few pages' time.
+// A page here takes longer than the poll, as a page of the real index did
+// against a minute's poll on a slow link, so a load cut into poll-length
+// attempts has its requests cut off. The first indexReaders requests wait
+// for each other, so a serial load never reaches indexReaders in flight.
 func TestGoIndexFirstLoadReadsTheWindowInSlicesWithoutWaitingOnThePoll(t *testing.T) {
 	p := newPagedIndex(t, 7*day+time.Hour, 32*indexPage, 150*time.Millisecond)
+	p.gather = indexReaders
 	ix := pagedGoIndex(p, 100*time.Millisecond)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go ix.run(ctx, "go")
-	took := waitLoaded(t, ix, 3*time.Second)
-	ix.mu.RLock()
-	defer ix.mu.RUnlock()
-	if len(ix.seen) != len(p.entries) {
-		t.Errorf("loaded %d versions in %s, want all %d", len(ix.seen), took, len(p.entries))
-	}
-	for j, at := range p.entries {
-		if got := ix.seen[fmt.Sprintf("example.com/m%d@v1.0.0", j)]; !got.Equal(at) {
-			t.Fatalf("version %d first served %s, want %s", j, got, at)
+	for deadline := time.Now().Add(30 * time.Second); ix.notReady() != "" && p.cut.Load() == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the Go index window had not loaded after 30s: %s", ix.notReady())
 		}
 	}
+	if n := p.cut.Load(); n > 0 {
+		t.Fatalf("%d index requests cut off before their page was answered", n)
+	}
+	if got := p.maxInFlight.Load(); got != indexReaders {
+		t.Errorf("%d index requests in flight at most, want %d", got, indexReaders)
+	}
+	p.checkLoaded(t, ix)
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
 	if !ix.last.Equal(p.entries[len(p.entries)-1]) {
 		t.Errorf("last %s, want the index head %s", ix.last, p.entries[len(p.entries)-1])
 	}
