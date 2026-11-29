@@ -168,22 +168,29 @@ func (g *gateway) notReady() []string {
 	if g.recordsBehind() != "" {
 		out = append(out, "records")
 	}
-	if g.byName != nil {
-		if _, err := g.byName.certs.current(); err != nil {
-			out = append(out, "tls certificate")
-		}
-		if g.byName.npm != nil {
-			if _, err := g.byName.npm.certs.current(); err != nil {
-				out = append(out, "npm tls certificate")
-			}
-		}
-		if g.byName.maven != nil {
-			if _, err := g.byName.maven.certs.current(); err != nil {
-				out = append(out, "maven tls certificate")
-			}
+	out = append(out, g.certificatesNotLoaded()...)
+	sort.Strings(out)
+	return out
+}
+
+func (g *gateway) certificatesNotLoaded() []string {
+	if g.byName == nil {
+		return nil
+	}
+	var out []string
+	if _, err := g.byName.certs.current(); err != nil {
+		out = append(out, "tls certificate")
+	}
+	if g.byName.npm != nil {
+		if _, err := g.byName.npm.certs.current(); err != nil {
+			out = append(out, "npm tls certificate")
 		}
 	}
-	sort.Strings(out)
+	if g.byName.maven != nil {
+		if _, err := g.byName.maven.certs.current(); err != nil {
+			out = append(out, "maven tls certificate")
+		}
+	}
 	return out
 }
 
@@ -196,20 +203,8 @@ func (g *gateway) outOfService() bool {
 			return true
 		}
 	}
-	if g.byName != nil {
-		if _, err := g.byName.certs.current(); err != nil {
-			return true
-		}
-		if g.byName.npm != nil {
-			if _, err := g.byName.npm.certs.current(); err != nil {
-				return true
-			}
-		}
-		if g.byName.maven != nil {
-			if _, err := g.byName.maven.certs.current(); err != nil {
-				return true
-			}
-		}
+	if len(g.certificatesNotLoaded()) > 0 {
+		return true
 	}
 	for i := range g.cfg.Upstreams {
 		up := &g.cfg.Upstreams[i]
