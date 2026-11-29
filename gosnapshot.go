@@ -17,8 +17,8 @@ const goSnapshotHeader = "via-maris go index snapshot v1"
 
 const snapshotEvery = 10 * time.Minute
 
-// A temporary file renamed into place: a reader finds the previous snapshot
-// or this one whole, never part of one.
+// The snapshot is written to a temporary file and renamed into place, so a
+// reader finds the previous snapshot or this one whole, never part of one.
 func (ix *goIndex) writeSnapshot() error {
 	dir, name := filepath.Split(ix.snapshot)
 	tmp, err := os.CreateTemp(dir, name+".*")
