@@ -59,20 +59,21 @@ type PinnedFile struct {
 }
 
 type Upstream struct {
-	Name        string       `json:"name"`
-	Ecosystem   string       `json:"ecosystem"`
-	URL         string       `json:"url"`
-	Files       string       `json:"files"`
-	Index       string       `json:"index"`
-	SumDB       string       `json:"sumdb"`
-	IndexPoll   Duration     `json:"indexPoll"`
-	IndexMaxAge Duration     `json:"indexMaxAge"`
-	Hold        Duration     `json:"hold"`
-	Advisories  string       `json:"advisories"`
-	Exceptions  []Exception  `json:"exceptions"`
-	Pinned      []PinnedFile `json:"pinned"`
-	Held        string       `json:"held"`
-	Hosts       []string     `json:"hosts"`
+	Name          string       `json:"name"`
+	Ecosystem     string       `json:"ecosystem"`
+	URL           string       `json:"url"`
+	Files         string       `json:"files"`
+	Index         string       `json:"index"`
+	SumDB         string       `json:"sumdb"`
+	IndexPoll     Duration     `json:"indexPoll"`
+	IndexMaxAge   Duration     `json:"indexMaxAge"`
+	IndexSnapshot string       `json:"indexSnapshot"`
+	Hold          Duration     `json:"hold"`
+	Advisories    string       `json:"advisories"`
+	Exceptions    []Exception  `json:"exceptions"`
+	Pinned        []PinnedFile `json:"pinned"`
+	Held          string       `json:"held"`
+	Hosts         []string     `json:"hosts"`
 }
 
 func (u *Upstream) checked() bool {
@@ -495,6 +496,9 @@ func (u *Upstream) validate(seen map[string]bool) error {
 		}
 		if u.IndexPoll.Duration <= 0 || u.IndexMaxAge.Duration <= u.IndexPoll.Duration {
 			return fmt.Errorf("%s: indexMaxAge must exceed a positive indexPoll", where)
+		}
+		if u.IndexSnapshot != "" && !filepath.IsAbs(u.IndexSnapshot) {
+			return fmt.Errorf("%s: indexSnapshot must be an absolute path", where)
 		}
 	}
 	return nil
