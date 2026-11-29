@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -91,6 +94,65 @@ func TestNPMTarballOfMaliciousVersionIsRefusedNamingTheAdvisory(t *testing.T) {
 	if status != http.StatusOK || body != "tarball fsevents-1.2.3.tgz" {
 		t.Errorf("unlisted version: %d %q", status, body)
 	}
+}
+
+// A tarball request keeps only the tarball URLs and times of the packument,
+// so the memory it holds does not grow with the readmes and manifests a large
+// package's document carries.
+func TestNPMTarballIndexHoldsOnlyTarballsAndTimes(t *testing.T) {
+	raw := bigPackument(t, 2000)
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(raw) }))
+	t.Cleanup(reg.Close)
+	env := newTestEnv(t, npmUpstream(reg.URL))
+	up := npmUpstream(reg.URL)
+
+	before := liveHeap()
+	doc, status, err := env.g.tarballIndex(context.Background(), &up, "big")
+	held := liveHeap() - before
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("tarballIndex: %d %v", status, err)
+	}
+	if got := doc.Versions["1.0.7"].Dist.Tarball; got != "https://registry.example/big/-/big-1.0.7.tgz" {
+		t.Errorf("tarball %q", got)
+	}
+	if npmPublished(map[string]any{"time": doc.Time}, "1.0.7").IsZero() {
+		t.Errorf("no publication time for 1.0.7")
+	}
+	if held > int64(len(raw))/4 {
+		t.Errorf("holding the index of a %d-byte packument took %d bytes, want under a quarter of the document", len(raw), held)
+	}
+	runtime.KeepAlive(doc)
+}
+
+// bigPackument is a packument of n versions, each carrying its own 4 KiB
+// readme and description, as a long-lived package's document does.
+func bigPackument(t *testing.T, n int) []byte {
+	versions, times := map[string]any{}, map[string]any{}
+	for i := 0; i < n; i++ {
+		v := fmt.Sprintf("1.0.%d", i)
+		filler := strings.Repeat(v+" ", 4096/(len(v)+1))
+		versions[v] = map[string]any{
+			"name": "big", "version": v, "readme": filler, "description": filler,
+			"dependencies": map[string]any{"a": "^1", "b": "^2", "c": "^3"},
+			"dist":         map[string]any{"tarball": "https://registry.example/big/-/big-" + v + ".tgz", "integrity": filler[:88]},
+		}
+		times[v] = ago(100 * day)
+	}
+	raw, err := json.Marshal(map[string]any{"name": "big", "versions": versions, "time": times})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// liveHeap is the heap still reachable after a collection. A single collection
+// left bigPackument's 20 MB of maps counted, so it runs two.
+func liveHeap() int64 {
+	runtime.GC()
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return int64(m.HeapAlloc)
 }
 
 func TestNPMPackumentMarksRefusedVersionsAndMovesTagsWithinTheirLine(t *testing.T) {
