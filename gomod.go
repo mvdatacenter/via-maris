@@ -154,8 +154,8 @@ func (ix *goIndex) readRange(ctx context.Context, from, until time.Time) (time.T
 	}
 }
 
-// Read from one reader the week took 14 minutes; four readers took under
-// five with no request refused, while eight drew 429s from index.golang.org.
+// One reader took 14 minutes to read a 169-hour window from index.golang.org,
+// and four took under five with no request refused; eight drew 429s.
 const indexReaders = 4
 
 var indexRetry = 5 * time.Second
