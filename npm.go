@@ -110,6 +110,37 @@ func (g *gateway) packument(ctx context.Context, up *Upstream, name string) (map
 	return doc, http.StatusOK, nil
 }
 
+// npmTarballIndex is the part of a packument a tarball request reads. Tarball
+// requests are the bulk of an install, and decoding the whole packument for
+// each one held 64 MiB live for typescript's 16 MB document, against 1 MiB for
+// these fields, so concurrent installs ran the gateway out of memory.
+type npmTarballIndex struct {
+	Time     map[string]any `json:"time"`
+	Versions map[string]struct {
+		Dist struct {
+			Tarball string `json:"tarball"`
+		} `json:"dist"`
+	} `json:"versions"`
+}
+
+// tarballIndex fetches a package's full document, as packument does, keeping
+// only the tarball URLs and publication times.
+func (g *gateway) tarballIndex(ctx context.Context, up *Upstream, name string) (npmTarballIndex, int, error) {
+	var doc npmTarballIndex
+	resp, err := g.fetch(ctx, up.URL+"/"+url.PathEscape(name), "application/json")
+	if err != nil {
+		return doc, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return doc, resp.StatusCode, nil
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		return doc, 0, fmt.Errorf("%s: %w", name, err)
+	}
+	return doc, http.StatusOK, nil
+}
+
 func npmPublished(doc map[string]any, version string) time.Time {
 	times, _ := doc["time"].(map[string]any)
 	s, _ := times[version].(string)
@@ -189,7 +220,7 @@ func highestSemverBelow(vs []string, ceiling string, releaseOnly bool) string {
 // checking that version. A lockfile names the tarball directly, so this is
 // where a pinned install is refused.
 func (g *gateway) npmTarball(w http.ResponseWriter, r *http.Request, up *Upstream, name, file string) {
-	doc, status, err := g.packument(r.Context(), up, name)
+	doc, status, err := g.tarballIndex(r.Context(), up, name)
 	if err != nil {
 		upstreamError(w, err)
 		return
@@ -198,15 +229,12 @@ func (g *gateway) npmTarball(w http.ResponseWriter, r *http.Request, up *Upstrea
 		upstreamStatus(w, status, name)
 		return
 	}
-	versions, _ := doc["versions"].(map[string]any)
-	for v, m := range versions {
-		man, _ := m.(map[string]any)
-		dist, _ := man["dist"].(map[string]any)
-		tb, _ := dist["tarball"].(string)
+	for v, man := range doc.Versions {
+		tb := man.Dist.Tarball
 		if tb == "" || path.Base(tb) != file {
 			continue
 		}
-		vd := g.check(up, name, v, npmPublished(doc, v))
+		vd := g.check(up, name, v, npmPublished(map[string]any{"time": doc.Time}, v))
 		g.record(r, up, "artifact", name, v, vd)
 		if !vd.Served {
 			refuse(w, refusal(name, v, vd), true)
