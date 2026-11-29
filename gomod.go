@@ -103,7 +103,7 @@ func (ix *goIndex) read(ctx context.Context) error {
 	return nil
 }
 
-// readRange returns the newest timestamp read also on an error, so a caller
+// readRange returns the newest timestamp read even on an error, so a caller
 // can go on from there.
 func (ix *goIndex) readRange(ctx context.Context, from, until time.Time) (time.Time, error) {
 	last := from
