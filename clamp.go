@@ -372,7 +372,12 @@ func (r *clampRun) releaseConflictingPR(ctx context.Context, fullName string, pr
 		log.Printf("clamp-dependabot: %s#%d: conflicts with %s, left for Dependabot to rebase", fullName, pr.Number, pr.Base.Ref)
 		return true, false, "skipped", nil
 	}
-	if err := r.gh.updateRef(ctx, fullName, pr.Head.Ref, target, true); err != nil {
+	err = r.gh.updateRef(ctx, fullName, pr.Head.Ref, target, true)
+	if errors.Is(err, errRefMoved) {
+		log.Printf("clamp-dependabot: %s#%d: GitHub refused resetting %s, will re-read on next pass", fullName, pr.Number, pr.Head.Ref)
+		return true, false, "skipped", nil
+	}
+	if err != nil {
 		return false, false, "", err
 	}
 	log.Printf("clamp-dependabot: %s#%d: conflicts with %s; reset %s from %s to Dependabot's %s so Dependabot can rebase it", fullName, pr.Number, pr.Base.Ref, pr.Head.Ref, pr.Head.SHA, target)
@@ -1101,12 +1106,8 @@ func clampYarnLock(ctx context.Context, vc *verdictClient, pkgJSONText, baseLock
 			}
 		}
 	}
-	baseBySel := map[string]*yarnEntry{}
 	baseByPkg := map[string][]*yarnEntry{}
 	for _, e := range baseEntries {
-		for _, s := range e.selectors {
-			baseBySel[s] = e
-		}
 		if pkg, _, reg, ok := parseNPMSelector(e.selectors[0]); ok && reg {
 			baseByPkg[pkg] = append(baseByPkg[pkg], e)
 		}
@@ -1118,15 +1119,7 @@ func clampYarnLock(ctx context.Context, vc *verdictClient, pkgJSONText, baseLock
 		reason  string
 	}
 	heldSels := map[string]refusalInfo{}
-	var changedSels []string
-	for s, he := range headBySel {
-		be := baseBySel[s]
-		if be == nil || be.version != he.version {
-			changedSels = append(changedSels, s)
-		}
-	}
-	sort.Strings(changedSels)
-	for _, s := range changedSels {
+	for _, s := range sortedMapKeys(headBySel) {
 		pkg, _, reg, ok := parseNPMSelector(s)
 		if !ok || !reg {
 			continue
@@ -1470,11 +1463,6 @@ func clampPackageLock(ctx context.Context, vc *verdictClient, pkgJSONText, baseL
 		ver, _ := m["version"].(string)
 		if ver == "" {
 			continue
-		}
-		if bm, ok := basePkgs[p].(map[string]any); ok {
-			if bv, _ := bm["version"].(string); bv == ver {
-				continue
-			}
 		}
 		aliasName, realName := pkgNameForLockPath(p, m)
 		if realName == "" {

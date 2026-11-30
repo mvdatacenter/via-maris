@@ -356,6 +356,7 @@ type mockClampGitHub struct {
 	comments         map[string][]issueComment
 	refUpdates       []mockRefUpdate
 	rejectNextRef422 bool
+	headMovedTo      string
 	failNextPRs500   bool
 	seq              int
 }
@@ -437,6 +438,9 @@ func newMockClampGitHub(t *testing.T, key *rsa.PublicKey) (*mockClampGitHub, *ht
 			for _, pr := range m.prs[repoName] {
 				if fmt.Sprintf("%d", pr.Number) == num {
 					pr.Mergeable = m.mergeable[repoName+"#"+num]
+					if m.headMovedTo != "" {
+						pr.Head.SHA = m.headMovedTo
+					}
 					json.NewEncoder(w).Encode(pr)
 					return
 				}
@@ -1390,5 +1394,115 @@ func TestClampedDependabotTip(t *testing.T) {
 		if got != tc.want || ok != (tc.want != "") {
 			t.Errorf("%s: got %q %v, want %q", tc.name, got, ok, tc.want)
 		}
+	}
+}
+
+func TestClampHeldVersionUnchangedFromBase(t *testing.T) {
+	env := newClampTestEnv(t, 20)
+	hapiOld := env.reg.add(t, "@hapi/hapi", "21.4.11", 60*day, map[string]string{"@hapi/pez": "^6.1.2"})
+	hapiNew := env.reg.add(t, "@hapi/hapi", "21.4.12", 35*day, map[string]string{"@hapi/pez": "^6.1.2"})
+	pezServed := env.reg.add(t, "@hapi/pez", "6.1.2", 60*day, nil)
+	pezHeld := env.reg.add(t, "@hapi/pez", "6.1.3", 2*day, nil)
+	pkgJSON := `{"dependencies":{"@hapi/hapi":"^21.4.12"}}`
+
+	t.Run("yarn.lock", func(t *testing.T) {
+		lock := func(hapiVersion string, hapi *richNPMVersion) string {
+			return fmt.Sprintf(`# yarn lockfile v1
+
+"@hapi/hapi@^%s":
+  version "%s"
+  resolved "https://registry.yarnpkg.com/@hapi/hapi/-/hapi-%s.tgz#%s"
+  integrity %s
+  dependencies:
+    "@hapi/pez" "^6.1.2"
+
+"@hapi/pez@^6.1.2":
+  version "6.1.3"
+  resolved "https://registry.yarnpkg.com/@hapi/pez/-/pez-6.1.3.tgz#%s"
+  integrity %s
+`, hapiVersion, hapiVersion, hapiVersion, hapi.shasum, hapi.integrity, pezHeld.shasum, pezHeld.integrity)
+		}
+		out, changed, clamped, blocking, err := clampYarnLock(context.Background(), env.run.verdicts, pkgJSON, lock("21.4.11", hapiOld), lock("21.4.12", hapiNew))
+		if err != nil || len(blocking) != 0 {
+			t.Fatalf("err=%v blocking=%v", err, blocking)
+		}
+		if !changed || len(clamped) != 1 || !strings.Contains(clamped[0], "6.1.3 -> 6.1.2") {
+			t.Fatalf("changed=%v clamped=%v, want pez 6.1.3 -> 6.1.2", changed, clamped)
+		}
+		if !strings.Contains(out, "pez-6.1.2.tgz#"+pezServed.shasum) || strings.Contains(out, "6.1.3") {
+			t.Errorf("clamped lockfile does not pin served pez 6.1.2:\n%s", out)
+		}
+	})
+
+	t.Run("package-lock.json", func(t *testing.T) {
+		lock := func(hapiVersion string, hapi *richNPMVersion) string {
+			text, err := marshalJSONNoEscape(map[string]any{
+				"name": "app", "version": "1.0.0", "lockfileVersion": 3,
+				"packages": map[string]any{
+					"": map[string]any{"name": "app", "version": "1.0.0", "dependencies": map[string]string{"@hapi/hapi": "^21.4.12"}},
+					"node_modules/@hapi/hapi": map[string]any{
+						"version": hapiVersion, "resolved": "https://registry.npmjs.org/@hapi/hapi/-/hapi-" + hapiVersion + ".tgz", "integrity": hapi.integrity,
+						"dependencies": map[string]string{"@hapi/pez": "^6.1.2"},
+					},
+					"node_modules/@hapi/pez": map[string]any{
+						"version": "6.1.3", "resolved": "https://registry.npmjs.org/@hapi/pez/-/pez-6.1.3.tgz", "integrity": pezHeld.integrity,
+					},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return text
+		}
+		out, changed, clamped, blocking, err := clampPackageLock(context.Background(), env.run.verdicts, pkgJSON, lock("21.4.11", hapiOld), lock("21.4.12", hapiNew))
+		if err != nil || len(blocking) != 0 {
+			t.Fatalf("err=%v blocking=%v", err, blocking)
+		}
+		if !changed || len(clamped) != 1 || !strings.Contains(clamped[0], "6.1.3 -> 6.1.2") {
+			t.Fatalf("changed=%v clamped=%v, want pez 6.1.3 -> 6.1.2", changed, clamped)
+		}
+		if !strings.Contains(out, `"version": "6.1.2"`) || strings.Contains(out, "6.1.3") {
+			t.Errorf("clamped lockfile does not pin served pez 6.1.2:\n%s", out)
+		}
+	})
+}
+
+func TestClampDependabotResetRefusedOrHeadMoved(t *testing.T) {
+	env := newClampTestEnv(t, 20)
+	const repoName = "mvdatacenter/app"
+	env.gh.repos = []map[string]any{repo(repoName, false)}
+	env.gh.prs[repoName] = []pullRequest{
+		makePR(60, dependabotLogin, repoName, repoName, "dependabot/refused", "clamp-60", "b"),
+	}
+	conflicting := false
+	env.gh.mergeable[repoName+"#60"] = &conflicting
+	env.gh.prFiles[repoName+"#60"] = []pullFile{{Filename: "package.json", Status: "modified"}, {Filename: "yarn.lock", Status: "modified"}}
+	env.gh.prCommits[repoName+"#60"] = []pullCommit{
+		makePullCommit("dep-60", dependabotLogin, "Bot", "build(deps): bump x"),
+		makePullCommit("clamp-60", "clamp-app[bot]", "Bot", clampCommitHeadline),
+	}
+
+	env.gh.rejectNextRef422 = true
+	if err := env.run.run(context.Background()); err != nil {
+		t.Fatalf("a refused reset failed the pass: %v", err)
+	}
+	if len(env.gh.refUpdates) != 0 {
+		t.Fatalf("ref updates = %+v, want none after the refusal", env.gh.refUpdates)
+	}
+
+	env.gh.headMovedTo = "rebased-60"
+	if err := env.run.run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(env.gh.refUpdates) != 0 {
+		t.Fatalf("ref updates = %+v, want none while the head moved under the read", env.gh.refUpdates)
+	}
+
+	env.gh.headMovedTo = ""
+	if err := env.run.run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(env.gh.refUpdates) != 1 || env.gh.refUpdates[0].SHA != "dep-60" || !env.gh.refUpdates[0].Force {
+		t.Fatalf("ref updates = %+v, want the reset to dep-60 on the next pass", env.gh.refUpdates)
 	}
 }
