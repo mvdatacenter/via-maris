@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const clampMarkerPrefix = "<!-- via-maris-clamp: head="
@@ -32,7 +33,10 @@ type DependabotClampConfig struct {
 		PrivateKeyEnv     string `json:"privateKeyEnv"`
 	} `json:"github"`
 	MaxWritesPerPass int `json:"maxWritesPerPass"`
+	RebaseWaitHours  int `json:"rebaseWaitHours"`
 }
+
+const defaultRebaseWaitHours = 24
 
 func loadDependabotClampConfig(filePath string) (*DependabotClampConfig, error) {
 	var c DependabotClampConfig
@@ -64,6 +68,16 @@ func (c *DependabotClampConfig) validate() error {
 	if c.MaxWritesPerPass <= 0 {
 		return errors.New("maxWritesPerPass must be positive")
 	}
+	return c.validateRebaseWait()
+}
+
+func (c *DependabotClampConfig) validateRebaseWait() error {
+	if c.RebaseWaitHours < 0 {
+		return errors.New("rebaseWaitHours must be positive, or left out for the default")
+	}
+	if c.RebaseWaitHours == 0 {
+		c.RebaseWaitHours = defaultRebaseWaitHours
+	}
 	return nil
 }
 
@@ -71,6 +85,7 @@ type clampRun struct {
 	cfg      *DependabotClampConfig
 	gh       *githubApp
 	verdicts *verdictClient
+	now      func() time.Time
 }
 
 func newClampRun(cfg *DependabotClampConfig, client *http.Client) (*clampRun, error) {
@@ -88,6 +103,7 @@ func newClampRun(cfg *DependabotClampConfig, client *http.Client) (*clampRun, er
 	return &clampRun{
 		cfg: cfg,
 		gh:  gh,
+		now: time.Now,
 		verdicts: &verdictClient{
 			gateway:  cfg.Gateway,
 			upstream: cfg.Upstream,
@@ -169,6 +185,7 @@ func (r *clampRun) run(ctx context.Context) error {
 	sort.Slice(repos, func(i, j int) bool { return repos[i].FullName < repos[j].FullName })
 
 	var stats clampStats
+	var stuck []string
 	writes := 0
 	for _, repo := range repos {
 		if writes >= r.cfg.MaxWritesPerPass {
@@ -211,6 +228,9 @@ func (r *clampRun) run(ctx context.Context) error {
 				stats.commented++
 			case "reset":
 				stats.reset++
+			case "stuck":
+				stuck = append(stuck, fmt.Sprintf("%s#%d", repo.FullName, pr.Number))
+				stats.skipped++
 			default:
 				stats.skipped++
 			}
@@ -218,6 +238,10 @@ func (r *clampRun) run(ctx context.Context) error {
 	}
 	log.Printf("clamp-dependabot: scanned %d pull requests, committed %d, commented %d, reset %d, skipped %d",
 		stats.scanned, stats.committed, stats.commented, stats.reset, stats.skipped)
+	if len(stuck) > 0 {
+		return fmt.Errorf("Dependabot has not rebased %d conflicting pull request(s) carrying only its own commits within %dh: %s",
+			len(stuck), r.cfg.RebaseWaitHours, strings.Join(stuck, ", "))
+	}
 	return nil
 }
 
@@ -368,6 +392,10 @@ func (r *clampRun) releaseConflictingPR(ctx context.Context, fullName string, pr
 		return false, false, "", err
 	}
 	target, ok := clampedDependabotTip(commits)
+	if !ok && allDependabot(commits) && r.now().Sub(cur.UpdatedAt) > time.Duration(r.cfg.RebaseWaitHours)*time.Hour {
+		log.Printf("clamp-dependabot: %s#%d: conflicts with %s and Dependabot has not rebased it since %s", fullName, pr.Number, pr.Base.Ref, cur.UpdatedAt.Format(time.RFC3339))
+		return true, false, "stuck", nil
+	}
 	if !ok {
 		log.Printf("clamp-dependabot: %s#%d: conflicts with %s, left for Dependabot to rebase", fullName, pr.Number, pr.Base.Ref)
 		return true, false, "skipped", nil
@@ -389,15 +417,19 @@ func clampedDependabotTip(commits []pullCommit) (string, bool) {
 	for i > 0 && isClampCommit(commits[i-1]) {
 		i--
 	}
-	if i == len(commits) || i == 0 {
+	if i == len(commits) || !allDependabot(commits[:i]) {
 		return "", false
 	}
-	for _, c := range commits[:i] {
+	return commits[i-1].SHA, true
+}
+
+func allDependabot(commits []pullCommit) bool {
+	for _, c := range commits {
 		if c.Author == nil || c.Author.Login != dependabotLogin {
-			return "", false
+			return false
 		}
 	}
-	return commits[i-1].SHA, true
+	return len(commits) > 0
 }
 
 func isClampCommit(c pullCommit) bool {

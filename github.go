@@ -250,7 +250,8 @@ type pullRequest struct {
 	Base pullRef `json:"base"`
 	// Mergeable is present only on a single pull request read; GitHub leaves it null while it
 	// computes, so nil means not known.
-	Mergeable *bool `json:"mergeable"`
+	Mergeable *bool     `json:"mergeable"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 type pullCommit struct {

@@ -8,5 +8,6 @@
     "installationIdEnv": "GITHUB_APP_INSTALLATION_ID",
     "privateKeyEnv": "GITHUB_APP_PRIVATE_KEY"
   },
-  "maxWritesPerPass": 20
+  "maxWritesPerPass": 20,
+  "rebaseWaitHours": 24
 }
