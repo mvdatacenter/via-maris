@@ -1333,4 +1333,51 @@ func TestClampDependabotRelocksHeldEntryInheritedFromBase(t *testing.T) {
 			t.Errorf("clamped @hapi/pez = %+v, want 6.1.2", pezMeta)
 		}
 	})
+
+	t.Run("inherited direct dependency", func(t *testing.T) {
+		env := newClampTestEnv(t, 20)
+		hapiOld := env.reg.add(t, "@hapi/hapi", "21.4.11", 60*day, nil)
+		hapiNew := env.reg.add(t, "@hapi/hapi", "21.4.12", 35*day, nil)
+		pezHeld := env.reg.add(t, "@hapi/pez", "6.1.3", 3*day, nil)
+
+		pezEntry := fmt.Sprintf(`
+"@hapi/pez@^6.1.3":
+  version "6.1.3"
+  resolved "https://registry.yarnpkg.com/@hapi/pez/-/pez-6.1.3.tgz#%s"
+  integrity %s
+`, pezHeld.shasum, pezHeld.integrity)
+		hapiEntry := func(ver string, p *richNPMVersion) string {
+			return fmt.Sprintf(`# yarn lockfile v1
+
+"@hapi/hapi@^%s":
+  version "%s"
+  resolved "https://registry.yarnpkg.com/@hapi/hapi/-/hapi-%s.tgz#%s"
+  integrity %s
+`, ver, ver, ver, p.shasum, p.integrity)
+		}
+
+		env.gh.repos = []map[string]any{repo("mvdatacenter/app", false)}
+		env.gh.prs["mvdatacenter/app"] = []pullRequest{
+			makePR(52, "dependabot[bot]", "mvdatacenter/app", "mvdatacenter/app", "dependabot/npm_and_yarn/hapi-21.4.12", "head-52", "base-52"),
+		}
+		env.gh.prFiles["mvdatacenter/app#52"] = []pullFile{
+			{Filename: "package.json", Status: "modified"},
+			{Filename: "yarn.lock", Status: "modified"},
+		}
+		env.gh.files["mvdatacenter/app@head-52:package.json"] = `{"dependencies":{"@hapi/hapi":"^21.4.12","@hapi/pez":"^6.1.3"}}`
+		env.gh.files["mvdatacenter/app@head-52:yarn.lock"] = hapiEntry("21.4.12", hapiNew) + pezEntry
+		env.gh.files["mvdatacenter/app@base-52:yarn.lock"] = hapiEntry("21.4.11", hapiOld) + pezEntry
+
+		if err := env.run.run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if len(env.gh.refUpdates) != 0 {
+			t.Fatalf("refUpdates = %d, want 0 for a held direct dependency", len(env.gh.refUpdates))
+		}
+		c := env.gh.comments["mvdatacenter/app#52"]
+		if len(c) != 1 {
+			t.Fatalf("PR #52 comments = %d, want 1", len(c))
+		}
+		wantContains(t, c[0].Body, "<!-- via-maris-clamp: head=head-52 -->", "direct dependency @hapi/pez@6.1.3", "release-age hold until ")
+	})
 }
