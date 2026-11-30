@@ -1257,7 +1257,6 @@ func makePullCommit(sha, login, typ, message string) pullCommit {
 	return c
 }
 
-// Reproduces mvdatacenter/ansible-mining#2252, as mvdatacenter/ansible-mining#2260 records it.
 func TestClampDependabotReleasesClampedPRWhoseBaseMoved(t *testing.T) {
 	env := newClampTestEnv(t, 20)
 	hapi := env.reg.add(t, "@hapi/hapi", "21.4.12", 35*day, map[string]string{"@hapi/pez": "^6.1.2"})
@@ -1308,7 +1307,7 @@ func TestClampDependabotReleasesClampedPRWhoseBaseMoved(t *testing.T) {
 	clampMsg := clampCommitHeadline + "\n\nClamped transitive lockfile entries refused by via-maris:\n"
 	env.gh.prCommits[repoName+"#52"] = []pullCommit{
 		makePullCommit("dep-sha", dependabotLogin, "Bot", "build(deps): bump @hapi/hapi in /roles/proxy/files"),
-		makePullCommit("clamp-sha", "mark-of-alexandria[bot]", "Bot", clampMsg),
+		makePullCommit("clamp-sha", "clamp-app[bot]", "Bot", clampMsg),
 	}
 	env.gh.prCommits[repoName+"#53"] = []pullCommit{
 		makePullCommit("dep-53", dependabotLogin, "Bot", "build(deps): bump @hapi/hapi"),
@@ -1370,7 +1369,7 @@ func TestClampDependabotReleasesClampedPRWhoseBaseMoved(t *testing.T) {
 func TestClampedDependabotTip(t *testing.T) {
 	dep := func(sha string) pullCommit { return makePullCommit(sha, dependabotLogin, "Bot", "build(deps): bump x") }
 	clamp := func(sha string) pullCommit {
-		return makePullCommit(sha, "mark-of-alexandria[bot]", "Bot", clampCommitHeadline+"\n\nbody")
+		return makePullCommit(sha, "clamp-app[bot]", "Bot", clampCommitHeadline+"\n\nbody")
 	}
 	cases := []struct {
 		name    string
