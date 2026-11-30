@@ -1037,12 +1037,8 @@ func clampYarnLock(ctx context.Context, vc *verdictClient, pkgJSONText, baseLock
 			}
 		}
 	}
-	baseBySel := map[string]*yarnEntry{}
 	baseByPkg := map[string][]*yarnEntry{}
 	for _, e := range baseEntries {
-		for _, s := range e.selectors {
-			baseBySel[s] = e
-		}
 		if pkg, _, reg, ok := parseNPMSelector(e.selectors[0]); ok && reg {
 			baseByPkg[pkg] = append(baseByPkg[pkg], e)
 		}
@@ -1053,16 +1049,9 @@ func clampYarnLock(ctx context.Context, vc *verdictClient, pkgJSONText, baseLock
 		version string
 		reason  string
 	}
+	// See docs/configuration.md, "Clamping Dependabot lockfiles", step 3 (#35).
 	heldSels := map[string]refusalInfo{}
-	var changedSels []string
-	for s, he := range headBySel {
-		be := baseBySel[s]
-		if be == nil || be.version != he.version {
-			changedSels = append(changedSels, s)
-		}
-	}
-	sort.Strings(changedSels)
-	for _, s := range changedSels {
+	for _, s := range sortedMapKeys(headBySel) {
 		pkg, _, reg, ok := parseNPMSelector(s)
 		if !ok || !reg {
 			continue
@@ -1407,11 +1396,7 @@ func clampPackageLock(ctx context.Context, vc *verdictClient, pkgJSONText, baseL
 		if ver == "" {
 			continue
 		}
-		if bm, ok := basePkgs[p].(map[string]any); ok {
-			if bv, _ := bm["version"].(string); bv == ver {
-				continue
-			}
-		}
+		// See docs/configuration.md, "Clamping Dependabot lockfiles", step 3 (#35).
 		aliasName, realName := pkgNameForLockPath(p, m)
 		if realName == "" {
 			continue
