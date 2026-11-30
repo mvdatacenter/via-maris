@@ -16,7 +16,7 @@ cosign verify ghcr.io/mvdatacenter/via-maris:<tag> \
   --certificate-identity-regexp '^https://github.com/mvdatacenter/via-maris/\.github/workflows/release\.yml@refs/(heads/main$|tags/v)'
 ```
 
-Tags up to `v0.1.9` were published from a tag pushed by hand and are signed for `refs/tags/v…`; the expression above accepts both.
+Tags up to `v0.1.9` were published from a tag pushed by hand and are signed for `refs/tags/v…`, and later tags for `refs/heads/main`; the expression above accepts both.
 
 ## Sections
 
