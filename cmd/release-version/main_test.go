@@ -103,6 +103,43 @@ func TestTheReleaseWorkflowPublishesEachMergeToMain(t *testing.T) {
 	}
 }
 
+func identityRegexp(t *testing.T, path string) *regexp.Regexp {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := regexp.MustCompile(`--certificate-identity-regexp '([^']+)'`).FindAllStringSubmatch(string(raw), -1)
+	if len(found) != 1 {
+		t.Fatalf("%s has %d identity expressions, want 1", path, len(found))
+	}
+	return regexp.MustCompile(found[0][1])
+}
+
+func TestTheVerifyJobRefusesASignatureNotMadeByAMergeToMain(t *testing.T) {
+	const workflow = "https://github.com/mvdatacenter/via-maris/.github/workflows/release.yml"
+	verifyJob := identityRegexp(t, "../../.github/workflows/release.yml")
+	readers := identityRegexp(t, "../../docs/configuration.md")
+	for _, tc := range []struct {
+		identity          string
+		verifyJob, reader bool
+	}{
+		{workflow + "@refs/heads/main", true, true},
+		{workflow + "@refs/tags/v0.1.9", false, true},
+		{workflow + "@refs/heads/main-old", false, false},
+		{workflow + "@refs/heads/feat/34", false, false},
+		{workflow + "@refs/pull/35/merge", false, false},
+		{"https://github.com/someone/via-maris/.github/workflows/release.yml@refs/heads/main", false, false},
+	} {
+		if got := verifyJob.MatchString(tc.identity); got != tc.verifyJob {
+			t.Errorf("release.yml verify job accepts %s: %v, want %v", tc.identity, got, tc.verifyJob)
+		}
+		if got := readers.MatchString(tc.identity); got != tc.reader {
+			t.Errorf("docs/configuration.md expression accepts %s: %v, want %v", tc.identity, got, tc.reader)
+		}
+	}
+}
+
 func parse(t *testing.T, tag string) version {
 	t.Helper()
 	v, ok := parseTag(tag)
