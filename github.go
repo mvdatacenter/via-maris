@@ -248,6 +248,20 @@ type pullRequest struct {
 	} `json:"user"`
 	Head pullRef `json:"head"`
 	Base pullRef `json:"base"`
+	// Mergeable is present only on a single pull request read; GitHub leaves it null while it
+	// computes, so nil means not known.
+	Mergeable *bool `json:"mergeable"`
+}
+
+type pullCommit struct {
+	SHA    string `json:"sha"`
+	Commit struct {
+		Message string `json:"message"`
+	} `json:"commit"`
+	Author *struct {
+		Login string `json:"login"`
+		Type  string `json:"type"`
+	} `json:"author"`
 }
 
 type pullRef struct {
@@ -322,6 +336,37 @@ func (a *githubApp) pullRequestFiles(ctx context.Context, fullName string, numbe
 		}
 		var batch []pullFile
 		if err := readGitHubJSON(resp, http.StatusOK, fmt.Sprintf("%s#%d: listing files", fullName, number), &batch); err != nil {
+			return nil, err
+		}
+		out = append(out, batch...)
+		if len(batch) < 100 {
+			return out, nil
+		}
+	}
+}
+
+func (a *githubApp) pullRequest(ctx context.Context, fullName string, number int) (pullRequest, error) {
+	resp, err := a.do(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/pulls/%d", a.api, fullName, number), "token "+a.token, nil)
+	if err != nil {
+		return pullRequest{}, err
+	}
+	var pr pullRequest
+	if err := readGitHubJSON(resp, http.StatusOK, fmt.Sprintf("%s#%d: reading pull request", fullName, number), &pr); err != nil {
+		return pullRequest{}, err
+	}
+	return pr, nil
+}
+
+func (a *githubApp) pullRequestCommits(ctx context.Context, fullName string, number int) ([]pullCommit, error) {
+	var out []pullCommit
+	for page := 1; ; page++ {
+		u := fmt.Sprintf("%s/repos/%s/pulls/%d/commits?per_page=100&page=%d", a.api, fullName, number, page)
+		resp, err := a.do(ctx, http.MethodGet, u, "token "+a.token, nil)
+		if err != nil {
+			return nil, err
+		}
+		var batch []pullCommit
+		if err := readGitHubJSON(resp, http.StatusOK, fmt.Sprintf("%s#%d: listing commits", fullName, number), &batch); err != nil {
 			return nil, err
 		}
 		out = append(out, batch...)
@@ -497,21 +542,28 @@ func (a *githubApp) commitFiles(ctx context.Context, fullName, headRef, headSHA,
 		return "", fmt.Errorf("%s: creating commit: no sha", fullName)
 	}
 
-	refPayload, err := json.Marshal(map[string]any{"sha": newCommit.SHA, "force": false})
-	if err != nil {
+	if err := a.updateRef(ctx, fullName, headRef, newCommit.SHA, false); err != nil {
 		return "", err
 	}
-	rresp, err := a.do(ctx, http.MethodPatch, fmt.Sprintf("%s/repos/%s/git/refs/heads/%s", a.api, fullName, escapeGitHubPath(headRef)), "token "+a.token, refPayload)
+	return newCommit.SHA, nil
+}
+
+func (a *githubApp) updateRef(ctx context.Context, fullName, ref, sha string, force bool) error {
+	refPayload, err := json.Marshal(map[string]any{"sha": sha, "force": force})
 	if err != nil {
-		return "", err
+		return err
+	}
+	rresp, err := a.do(ctx, http.MethodPatch, fmt.Sprintf("%s/repos/%s/git/refs/heads/%s", a.api, fullName, escapeGitHubPath(ref)), "token "+a.token, refPayload)
+	if err != nil {
+		return err
 	}
 	defer rresp.Body.Close()
 	if rresp.StatusCode == http.StatusConflict || rresp.StatusCode == http.StatusUnprocessableEntity {
-		return "", errRefMoved
+		return errRefMoved
 	}
 	if rresp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(rresp.Body, 512))
-		return "", fmt.Errorf("%s: updating ref %s: %s %s", fullName, headRef, rresp.Status, strings.TrimSpace(string(b)))
+		return fmt.Errorf("%s: updating ref %s: %s %s", fullName, ref, rresp.Status, strings.TrimSpace(string(b)))
 	}
-	return newCommit.SHA, nil
+	return nil
 }
