@@ -1223,3 +1223,161 @@ func TestClampDependabotFilteringRefMovedCapAndFailClosed(t *testing.T) {
 		t.Fatalf("expected 500 github outage error, got %v", err)
 	}
 }
+
+// See docs/configuration.md, "Clamping Dependabot lockfiles", step 3 (#35).
+func TestClampDependabotRelocksHeldEntryInheritedFromBase(t *testing.T) {
+	t.Run("yarn.lock", func(t *testing.T) {
+		env := newClampTestEnv(t, 20)
+		hapiOld := env.reg.add(t, "@hapi/hapi", "21.4.11", 60*day, map[string]string{"@hapi/pez": "^6.1.2"})
+		hapiNew := env.reg.add(t, "@hapi/hapi", "21.4.12", 35*day, map[string]string{"@hapi/pez": "^6.1.2"})
+		env.reg.add(t, "@hapi/pez", "6.1.2", 50*day, nil)
+		pezHeld := env.reg.add(t, "@hapi/pez", "6.1.3", 3*day, nil)
+
+		pkgJSON := `{"name":"worker","version":"1.0.0","dependencies":{"@hapi/hapi":"^21.4.12"}}` + "\n"
+		pezEntry := fmt.Sprintf(`
+"@hapi/pez@^6.1.2":
+  version "6.1.3"
+  resolved "https://registry.yarnpkg.com/@hapi/pez/-/pez-6.1.3.tgz#%s"
+  integrity %s
+`, pezHeld.shasum, pezHeld.integrity)
+		baseLock := fmt.Sprintf(`# yarn lockfile v1
+
+"@hapi/hapi@^21.4.11":
+  version "21.4.11"
+  resolved "https://registry.yarnpkg.com/@hapi/hapi/-/hapi-21.4.11.tgz#%s"
+  integrity %s
+  dependencies:
+    "@hapi/pez" "^6.1.2"
+`, hapiOld.shasum, hapiOld.integrity) + pezEntry
+		headLock := fmt.Sprintf(`# yarn lockfile v1
+
+"@hapi/hapi@^21.4.12":
+  version "21.4.12"
+  resolved "https://registry.yarnpkg.com/@hapi/hapi/-/hapi-21.4.12.tgz#%s"
+  integrity %s
+  dependencies:
+    "@hapi/pez" "^6.1.2"
+`, hapiNew.shasum, hapiNew.integrity) + pezEntry
+
+		env.gh.repos = []map[string]any{repo("mvdatacenter/app", false)}
+		env.gh.prs["mvdatacenter/app"] = []pullRequest{
+			makePR(50, "dependabot[bot]", "mvdatacenter/app", "mvdatacenter/app", "dependabot/npm_and_yarn/hapi-21.4.12", "head-50", "base-50"),
+		}
+		env.gh.prFiles["mvdatacenter/app#50"] = []pullFile{
+			{Filename: "package.json", Status: "modified"},
+			{Filename: "yarn.lock", Status: "modified"},
+		}
+		env.gh.files["mvdatacenter/app@head-50:package.json"] = pkgJSON
+		env.gh.files["mvdatacenter/app@head-50:yarn.lock"] = headLock
+		env.gh.files["mvdatacenter/app@base-50:yarn.lock"] = baseLock
+
+		if err := env.run.run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if len(env.gh.refUpdates) != 1 {
+			t.Fatalf("refUpdates = %d, want 1 (comments: %v)", len(env.gh.refUpdates), env.gh.comments["mvdatacenter/app#50"])
+		}
+		after := fetchYarnLockTarballs(t, env.gw, env.gh.refUpdates[0].Files["yarn.lock"])
+		if after["@hapi/pez@6.1.2"] != http.StatusOK || after["@hapi/hapi@21.4.12"] != http.StatusOK || len(after) != 2 {
+			t.Errorf("clamped tarballs = %v, want @hapi/hapi@21.4.12 and @hapi/pez@6.1.2 served", after)
+		}
+	})
+
+	t.Run("package-lock.json", func(t *testing.T) {
+		env := newClampTestEnv(t, 20)
+		hapiOld := env.reg.add(t, "@hapi/hapi", "21.4.11", 60*day, map[string]string{"@hapi/pez": "^6.1.2"})
+		hapiNew := env.reg.add(t, "@hapi/hapi", "21.4.12", 35*day, map[string]string{"@hapi/pez": "^6.1.2"})
+		env.reg.add(t, "@hapi/pez", "6.1.2", 50*day, nil)
+		pezHeld := env.reg.add(t, "@hapi/pez", "6.1.3", 3*day, nil)
+
+		pez := map[string]any{"version": "6.1.3", "resolved": "https://registry.npmjs.org/@hapi/pez/-/pez-6.1.3.tgz", "integrity": pezHeld.integrity}
+		lock := func(hapiVer, hapiInteg string) string {
+			text, _ := marshalJSONNoEscape(map[string]any{
+				"name": "app", "version": "1.0.0", "lockfileVersion": 3,
+				"packages": map[string]any{
+					"": map[string]any{"name": "app", "version": "1.0.0", "dependencies": map[string]string{"@hapi/hapi": "^" + hapiVer}},
+					"node_modules/@hapi/hapi": map[string]any{
+						"version": hapiVer, "resolved": "https://registry.npmjs.org/@hapi/hapi/-/hapi-" + hapiVer + ".tgz", "integrity": hapiInteg,
+						"dependencies": map[string]string{"@hapi/pez": "^6.1.2"},
+					},
+					"node_modules/@hapi/pez": pez,
+				},
+			})
+			return text
+		}
+
+		env.gh.repos = []map[string]any{repo("mvdatacenter/app", false)}
+		env.gh.prs["mvdatacenter/app"] = []pullRequest{
+			makePR(51, "dependabot[bot]", "mvdatacenter/app", "mvdatacenter/app", "dependabot/npm_and_yarn/hapi-21.4.12", "head-51", "base-51"),
+		}
+		env.gh.prFiles["mvdatacenter/app#51"] = []pullFile{
+			{Filename: "package.json", Status: "modified"},
+			{Filename: "package-lock.json", Status: "modified"},
+		}
+		env.gh.files["mvdatacenter/app@head-51:package.json"] = `{"name":"app","version":"1.0.0","dependencies":{"@hapi/hapi":"^21.4.12"}}` + "\n"
+		env.gh.files["mvdatacenter/app@head-51:package-lock.json"] = lock("21.4.12", hapiNew.integrity)
+		env.gh.files["mvdatacenter/app@base-51:package-lock.json"] = lock("21.4.11", hapiOld.integrity)
+
+		if err := env.run.run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if len(env.gh.refUpdates) != 1 {
+			t.Fatalf("refUpdates = %d, want 1 (comments: %v)", len(env.gh.refUpdates), env.gh.comments["mvdatacenter/app#51"])
+		}
+		var clamped map[string]any
+		if err := json.Unmarshal([]byte(env.gh.refUpdates[0].Files["package-lock.json"]), &clamped); err != nil {
+			t.Fatal(err)
+		}
+		pezMeta := clamped["packages"].(map[string]any)["node_modules/@hapi/pez"].(map[string]any)
+		if pezMeta["version"] != "6.1.2" {
+			t.Errorf("clamped @hapi/pez = %+v, want 6.1.2", pezMeta)
+		}
+	})
+
+	t.Run("inherited direct dependency", func(t *testing.T) {
+		env := newClampTestEnv(t, 20)
+		hapiOld := env.reg.add(t, "@hapi/hapi", "21.4.11", 60*day, nil)
+		hapiNew := env.reg.add(t, "@hapi/hapi", "21.4.12", 35*day, nil)
+		pezHeld := env.reg.add(t, "@hapi/pez", "6.1.3", 3*day, nil)
+
+		pezEntry := fmt.Sprintf(`
+"@hapi/pez@^6.1.3":
+  version "6.1.3"
+  resolved "https://registry.yarnpkg.com/@hapi/pez/-/pez-6.1.3.tgz#%s"
+  integrity %s
+`, pezHeld.shasum, pezHeld.integrity)
+		hapiEntry := func(ver string, p *richNPMVersion) string {
+			return fmt.Sprintf(`# yarn lockfile v1
+
+"@hapi/hapi@^%s":
+  version "%s"
+  resolved "https://registry.yarnpkg.com/@hapi/hapi/-/hapi-%s.tgz#%s"
+  integrity %s
+`, ver, ver, ver, p.shasum, p.integrity)
+		}
+
+		env.gh.repos = []map[string]any{repo("mvdatacenter/app", false)}
+		env.gh.prs["mvdatacenter/app"] = []pullRequest{
+			makePR(52, "dependabot[bot]", "mvdatacenter/app", "mvdatacenter/app", "dependabot/npm_and_yarn/hapi-21.4.12", "head-52", "base-52"),
+		}
+		env.gh.prFiles["mvdatacenter/app#52"] = []pullFile{
+			{Filename: "package.json", Status: "modified"},
+			{Filename: "yarn.lock", Status: "modified"},
+		}
+		env.gh.files["mvdatacenter/app@head-52:package.json"] = `{"dependencies":{"@hapi/hapi":"^21.4.12","@hapi/pez":"^6.1.3"}}`
+		env.gh.files["mvdatacenter/app@head-52:yarn.lock"] = hapiEntry("21.4.12", hapiNew) + pezEntry
+		env.gh.files["mvdatacenter/app@base-52:yarn.lock"] = hapiEntry("21.4.11", hapiOld) + pezEntry
+
+		if err := env.run.run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if len(env.gh.refUpdates) != 0 {
+			t.Fatalf("refUpdates = %d, want 0 for a held direct dependency", len(env.gh.refUpdates))
+		}
+		c := env.gh.comments["mvdatacenter/app#52"]
+		if len(c) != 1 {
+			t.Fatalf("PR #52 comments = %d, want 1", len(c))
+		}
+		wantContains(t, c[0].Body, "<!-- via-maris-clamp: head=head-52 -->", "direct dependency @hapi/pez@6.1.3", "release-age hold until ")
+	})
+}
