@@ -8,13 +8,15 @@ docker build -t via-maris .
 docker run -p 8480:8480 -v "$PWD/config.json:/etc/via-maris/config.json:ro" via-maris
 ```
 
-Each `v*` tag publishes `ghcr.io/mvdatacenter/via-maris:<tag>`, built with the tag as the version that `/healthz` and `/metrics` report and signed by this repository's release workflow with cosign keyless signing. The package is public, so pulling the image or checking its signature needs no login. This checks the signature:
+Each merge to `main` that changes more than documentation publishes `ghcr.io/mvdatacenter/via-maris:<tag>`, where `<tag>` is the highest `vMAJOR.MINOR.PATCH` tag with its patch number raised by one. The release workflow tags the merged commit with it, builds the image with it as the version that `/healthz` and `/metrics` report, and signs the image with cosign keyless signing. Each tag orders above the one before it, so an image updater that selects `vMAJOR.MINOR.PATCH` tags by semantic version moves to each new one. The package is public, so pulling the image or checking its signature needs no login. This checks the signature:
 
 ```
 cosign verify ghcr.io/mvdatacenter/via-maris:<tag> \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  --certificate-identity-regexp '^https://github.com/mvdatacenter/via-maris/\.github/workflows/release\.yml@refs/tags/v'
+  --certificate-identity-regexp '^https://github.com/mvdatacenter/via-maris/\.github/workflows/release\.yml@refs/(heads/main$|tags/v)'
 ```
+
+Tags up to `v0.1.9` were published from a tag pushed by hand and are signed for `refs/tags/v…`, and later tags for `refs/heads/main`; the expression above accepts both.
 
 ## Sections
 
