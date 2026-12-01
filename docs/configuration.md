@@ -8,13 +8,15 @@ docker build -t via-maris .
 docker run -p 8480:8480 -v "$PWD/config.json:/etc/via-maris/config.json:ro" via-maris
 ```
 
-Each `v*` tag publishes `ghcr.io/mvdatacenter/via-maris:<tag>`, built with the tag as the version that `/healthz` and `/metrics` report and signed by this repository's release workflow with cosign keyless signing. The package is public, so pulling the image or checking its signature needs no login. This checks the signature:
+Each merge to `main` that changes more than documentation publishes `ghcr.io/mvdatacenter/via-maris:<tag>`, where `<tag>` is the highest `vMAJOR.MINOR.PATCH` tag with its patch number raised by one. The release workflow tags the merged commit with it, builds the image with it as the version that `/healthz` and `/metrics` report, and signs the image with cosign keyless signing. Each tag orders above the one before it, so an image updater that selects `vMAJOR.MINOR.PATCH` tags by semantic version moves to each new one. The package is public, so pulling the image or checking its signature needs no login. This checks the signature:
 
 ```
 cosign verify ghcr.io/mvdatacenter/via-maris:<tag> \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  --certificate-identity-regexp '^https://github.com/mvdatacenter/via-maris/\.github/workflows/release\.yml@refs/tags/v'
+  --certificate-identity-regexp '^https://github.com/mvdatacenter/via-maris/\.github/workflows/release\.yml@refs/(heads/main$|tags/v)'
 ```
+
+Tags up to `v0.1.9` were published from a tag pushed by hand and are signed for `refs/tags/v…`, and later tags for `refs/heads/main`; the expression above accepts both.
 
 ## Sections
 
@@ -200,7 +202,7 @@ A pass:
 1. Mints a GitHub App installation token scoped to `contents: write` and `pull_requests: write`.
 2. Scans open pull requests across non-archived repositories under `github.owner` where the author is `dependabot[bot]`, the head repository matches the base repository, every changed file is `package.json`, `yarn.lock`, or `package-lock.json`, and at least one `yarn.lock` (v1) or `package-lock.json` (v2 or v3) changed.
 3. Reads each pull request's merge state. A pull request that conflicts with its base is never clamped, since only Dependabot can rebuild it on the moved base and Dependabot refuses to rebase a branch carrying a commit it did not write. When the conflicting branch's commits are Dependabot's followed only by this job's clamp commits (bot-authored, opening with the clamp commit headline), the pass resets the branch to Dependabot's last commit with a forced ref update, which leaves the branch carrying only Dependabot's commits, the state in which Dependabot rebases a conflicting pull request; the next pass clamps the rebuilt pull request against the new base. If Dependabot rebases in the instant between the read and the reset, the reset restores its older conflicting commit, and the branch is again in that state. A conflicting branch carrying only Dependabot's commits is waiting for Dependabot to rebase it; once its pull request has gone `rebaseWaitHours` without an update, the pass finishes the remaining pull requests and then exits non-zero naming each such pull request, so the scheduler records a failed run instead of a stalled update going unnoticed. A conflicting branch carrying any other commit is left as it is.
-4. Fetches each remaining pull request's base lockfile and head manifest and lockfile as raw data through the GitHub API — with no checkout and no script execution — and checks every registry entry in the head lockfile against `GET /verdicts/<upstream>/<package>`, including entries the base lockfile already holds, since the pull request's install fetches those too.
+4. Fetches each pull request's base lockfile and head manifest and lockfile as raw data through the GitHub API — with no checkout and no script execution — and checks every entry of the head lockfile against `GET /verdicts/<upstream>/<package>`, including entries the pull request left as the base branch locks them, because a frozen install fetches every entry.
 5. Leaves the pull request untouched when every locked version is served.
 6. When any direct dependency in `package.json` is refused, or no served version satisfies a required transitive semver range, leaves the lockfile untouched and posts or updates one idempotent comment carrying `<!-- via-maris-clamp: head=<sha> -->` naming each blocking package, version, and refusal reason. A later pass seeing that marker for the same head SHA takes no action.
 7. When every direct dependency is served and one or more transitive entries are refused, rebuilds the reachable lockfile entries deterministically — preferring the highest served version already locked on the base branch that satisfies the range, and otherwise the highest served version from `/verdicts/` — pruning orphaned entries introduced only by the held version and preserving the lockfile's public registry host. It commits only the clamped lockfile(s) through the GitHub Git Data API using a non-force ref update (`force: false`), so a concurrent Dependabot rebase wins cleanly and is re-read on the next pass.

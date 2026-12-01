@@ -1150,6 +1150,7 @@ func clampYarnLock(ctx context.Context, vc *verdictClient, pkgJSONText, baseLock
 		version string
 		reason  string
 	}
+	// See docs/configuration.md, "Clamping Dependabot lockfiles", step 4.
 	heldSels := map[string]refusalInfo{}
 	for _, s := range sortedMapKeys(headBySel) {
 		pkg, _, reg, ok := parseNPMSelector(s)
@@ -1496,6 +1497,7 @@ func clampPackageLock(ctx context.Context, vc *verdictClient, pkgJSONText, baseL
 		if ver == "" {
 			continue
 		}
+		// See docs/configuration.md, "Clamping Dependabot lockfiles", step 4.
 		aliasName, realName := pkgNameForLockPath(p, m)
 		if realName == "" {
 			continue
