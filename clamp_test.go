@@ -347,6 +347,8 @@ type mockClampGitHub struct {
 	repos            []map[string]any
 	prs              map[string][]pullRequest
 	prFiles          map[string][]pullFile
+	prCommits        map[string][]pullCommit
+	mergeable        map[string]*bool
 	files            map[string]string
 	commits          map[string]string
 	trees            map[string]map[string]string
@@ -354,6 +356,7 @@ type mockClampGitHub struct {
 	comments         map[string][]issueComment
 	refUpdates       []mockRefUpdate
 	rejectNextRef422 bool
+	headMovedTo      string
 	failNextPRs500   bool
 	seq              int
 }
@@ -371,14 +374,16 @@ type mockRefUpdate struct {
 func newMockClampGitHub(t *testing.T, key *rsa.PublicKey) (*mockClampGitHub, *httptest.Server) {
 	t.Helper()
 	m := &mockClampGitHub{
-		key:      key,
-		prs:      map[string][]pullRequest{},
-		prFiles:  map[string][]pullFile{},
-		files:    map[string]string{},
-		commits:  map[string]string{},
-		trees:    map[string]map[string]string{},
-		blobs:    map[string]string{},
-		comments: map[string][]issueComment{},
+		key:       key,
+		prs:       map[string][]pullRequest{},
+		prFiles:   map[string][]pullFile{},
+		prCommits: map[string][]pullCommit{},
+		mergeable: map[string]*bool{},
+		files:     map[string]string{},
+		commits:   map[string]string{},
+		trees:     map[string]map[string]string{},
+		blobs:     map[string]string{},
+		comments:  map[string][]issueComment{},
 	}
 	ghVerifier := &fakeGitHub{t: t, key: key}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -425,6 +430,22 @@ func newMockClampGitHub(t *testing.T, key *rsa.PublicKey) (*mockClampGitHub, *ht
 				return
 			}
 			json.NewEncoder(w).Encode(m.prs[repoName])
+		case r.Method == http.MethodGet && strings.HasPrefix(sub, "pulls/") && strings.HasSuffix(sub, "/commits"):
+			num := strings.TrimSuffix(strings.TrimPrefix(sub, "pulls/"), "/commits")
+			json.NewEncoder(w).Encode(m.prCommits[repoName+"#"+num])
+		case r.Method == http.MethodGet && strings.HasPrefix(sub, "pulls/") && !strings.Contains(strings.TrimPrefix(sub, "pulls/"), "/"):
+			num := strings.TrimPrefix(sub, "pulls/")
+			for _, pr := range m.prs[repoName] {
+				if fmt.Sprintf("%d", pr.Number) == num {
+					pr.Mergeable = m.mergeable[repoName+"#"+num]
+					if m.headMovedTo != "" {
+						pr.Head.SHA = m.headMovedTo
+					}
+					json.NewEncoder(w).Encode(pr)
+					return
+				}
+			}
+			http.NotFound(w, r)
 		case r.Method == http.MethodGet && strings.HasPrefix(sub, "pulls/") && strings.HasSuffix(sub, "/files"):
 			num := strings.TrimSuffix(strings.TrimPrefix(sub, "pulls/"), "/files")
 			json.NewEncoder(w).Encode(m.prFiles[repoName+"#"+num])
@@ -541,11 +562,16 @@ func newMockClampGitHub(t *testing.T, key *rsa.PublicKey) (*mockClampGitHub, *ht
 				Force bool   `json:"force"`
 			}
 			json.NewDecoder(r.Body).Decode(&req)
+			matched := false
 			for i := range m.refUpdates {
 				if m.refUpdates[i].SHA == req.SHA {
 					m.refUpdates[i].Ref = ref
 					m.refUpdates[i].Force = req.Force
+					matched = true
 				}
+			}
+			if !matched {
+				m.refUpdates = append(m.refUpdates, mockRefUpdate{Repo: repoName, Ref: ref, SHA: req.SHA, Force: req.Force})
 			}
 			for i := range m.prs[repoName] {
 				if m.prs[repoName][i].Head.Ref == ref {
@@ -565,6 +591,7 @@ func makePR(num int, author, headRepo, baseRepo, headRef, headSHA, baseSHA strin
 	var pr pullRequest
 	pr.Number = num
 	pr.User.Login = author
+	pr.UpdatedAt = time.Now()
 	pr.Head.Ref = headRef
 	pr.Head.SHA = headSHA
 	pr.Head.Repo = &struct {
@@ -1224,7 +1251,244 @@ func TestClampDependabotFilteringRefMovedCapAndFailClosed(t *testing.T) {
 	}
 }
 
-// See docs/configuration.md, "Clamping Dependabot lockfiles", step 3 (#35).
+func makePullCommit(sha, login, typ, message string) pullCommit {
+	var c pullCommit
+	c.SHA = sha
+	c.Commit.Message = message
+	c.Author = &struct {
+		Login string `json:"login"`
+		Type  string `json:"type"`
+	}{Login: login, Type: typ}
+	return c
+}
+
+func TestClampDependabotReleasesClampedPRWhoseBaseMoved(t *testing.T) {
+	env := newClampTestEnv(t, 20)
+	hapi := env.reg.add(t, "@hapi/hapi", "21.4.12", 35*day, map[string]string{"@hapi/pez": "^6.1.2"})
+	env.reg.add(t, "@hapi/pez", "6.1.1", 90*day, nil)
+	pezServed := env.reg.add(t, "@hapi/pez", "6.1.2", 60*day, nil)
+	pezHeld := env.reg.add(t, "@hapi/pez", "6.1.3", 2*day, nil)
+
+	pkgJSON := `{"dependencies":{"@hapi/hapi":"^21.4.12"}}`
+	lockWithPez := func(pezVersion string, pez *richNPMVersion) string {
+		return fmt.Sprintf(`# yarn lockfile v1
+
+"@hapi/hapi@^21.4.12":
+  version "21.4.12"
+  resolved "https://registry.yarnpkg.com/@hapi/hapi/-/hapi-21.4.12.tgz#%s"
+  integrity %s
+  dependencies:
+    "@hapi/pez" "^6.1.2"
+
+"@hapi/pez@^6.1.2":
+  version "%s"
+  resolved "https://registry.yarnpkg.com/@hapi/pez/-/pez-%s.tgz#%s"
+  integrity %s
+`, hapi.shasum, hapi.integrity, pezVersion, pezVersion, pez.shasum, pez.integrity)
+	}
+	heldLock := lockWithPez("6.1.3", pezHeld)
+
+	const repoName = "mvdatacenter/app"
+	const ref = "dependabot/npm_and_yarn/roles/proxy/files/hapi/hapi-21.4.12"
+	env.gh.repos = []map[string]any{repo(repoName, false)}
+	env.gh.prs[repoName] = []pullRequest{
+		makePR(52, dependabotLogin, repoName, repoName, ref, "clamp-sha", "base-before-revert"),
+		makePR(53, dependabotLogin, repoName, repoName, "dependabot/edited", "human-sha", "base-before-revert"),
+		makePR(54, dependabotLogin, repoName, repoName, "dependabot/unclamped", "dep-54", "base-before-revert"),
+	}
+	conflicting := false
+	for _, n := range []int{52, 53, 54} {
+		key := fmt.Sprintf("%s#%d", repoName, n)
+		env.gh.mergeable[key] = &conflicting
+		env.gh.prFiles[key] = []pullFile{
+			{Filename: "roles/proxy/files/package.json", Status: "modified"},
+			{Filename: "roles/proxy/files/yarn.lock", Status: "modified"},
+		}
+	}
+	for _, sha := range []string{"clamp-sha", "human-sha", "dep-54", "base-before-revert"} {
+		env.gh.files[repoName+"@"+sha+":roles/proxy/files/package.json"] = pkgJSON
+		env.gh.files[repoName+"@"+sha+":roles/proxy/files/yarn.lock"] = heldLock
+	}
+	clampMsg := clampCommitHeadline + "\n\nClamped transitive lockfile entries refused by via-maris:\n"
+	env.gh.prCommits[repoName+"#52"] = []pullCommit{
+		makePullCommit("dep-sha", dependabotLogin, "Bot", "build(deps): bump @hapi/hapi in /roles/proxy/files"),
+		makePullCommit("clamp-sha", "clamp-app[bot]", "Bot", clampMsg),
+	}
+	env.gh.prCommits[repoName+"#53"] = []pullCommit{
+		makePullCommit("dep-53", dependabotLogin, "Bot", "build(deps): bump @hapi/hapi"),
+		makePullCommit("human-sha", "alice", "User", "fix the lockfile by hand"),
+	}
+	env.gh.prCommits[repoName+"#54"] = []pullCommit{
+		makePullCommit("dep-54", dependabotLogin, "Bot", "build(deps): bump @hapi/hapi"),
+	}
+
+	if err := env.run.run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(env.gh.refUpdates) != 1 {
+		t.Fatalf("ref updates = %+v, want exactly the reset of #52", env.gh.refUpdates)
+	}
+	if got := env.gh.refUpdates[0]; got.Ref != ref || got.SHA != "dep-sha" || !got.Force {
+		t.Fatalf("ref update = %+v, want %s forced back to Dependabot's dep-sha", got, ref)
+	}
+	for _, n := range []int{52, 53, 54} {
+		if c := env.gh.comments[fmt.Sprintf("%s#%d", repoName, n)]; len(c) != 0 {
+			t.Errorf("#%d got comments %v, want none", n, c)
+		}
+	}
+
+	env.gh.prCommits[repoName+"#52"] = env.gh.prCommits[repoName+"#52"][:1]
+	env.gh.files[repoName+"@dep-sha:roles/proxy/files/package.json"] = pkgJSON
+	env.gh.files[repoName+"@dep-sha:roles/proxy/files/yarn.lock"] = heldLock
+	if err := env.run.run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(env.gh.refUpdates) != 1 {
+		t.Fatalf("second pass wrote %+v, want nothing while #52 waits for Dependabot", env.gh.refUpdates[1:])
+	}
+
+	baseAfterRevert := lockWithPez("6.1.2", pezServed)
+	env.gh.prs[repoName] = env.gh.prs[repoName][:1]
+	env.gh.prs[repoName][0].Head.SHA = "rebased-sha"
+	env.gh.prs[repoName][0].Base.SHA = "base-after-revert"
+	mergeable := true
+	env.gh.mergeable[repoName+"#52"] = &mergeable
+	env.gh.files[repoName+"@rebased-sha:roles/proxy/files/package.json"] = pkgJSON
+	env.gh.files[repoName+"@rebased-sha:roles/proxy/files/yarn.lock"] = heldLock
+	env.gh.files[repoName+"@base-after-revert:roles/proxy/files/yarn.lock"] = baseAfterRevert
+	if err := env.run.run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(env.gh.refUpdates) != 2 {
+		t.Fatalf("ref updates after rebase = %+v, want a clamp commit", env.gh.refUpdates)
+	}
+	clamp := env.gh.refUpdates[1]
+	if clamp.Ref != ref || clamp.Force || clamp.Parent != "rebased-sha" {
+		t.Fatalf("clamp update = %+v, want a non-force commit on rebased-sha", clamp)
+	}
+	if lock := clamp.Files["roles/proxy/files/yarn.lock"]; !strings.Contains(lock, `version "6.1.2"`) || strings.Contains(lock, "6.1.3") {
+		t.Errorf("clamped lockfile does not pin served pez 6.1.2:\n%s", lock)
+	}
+}
+
+func TestClampedDependabotTip(t *testing.T) {
+	dep := func(sha string) pullCommit { return makePullCommit(sha, dependabotLogin, "Bot", "build(deps): bump x") }
+	clamp := func(sha string) pullCommit {
+		return makePullCommit(sha, "clamp-app[bot]", "Bot", clampCommitHeadline+"\n\nbody")
+	}
+	cases := []struct {
+		name    string
+		commits []pullCommit
+		want    string
+	}{
+		{"dependabot then clamp", []pullCommit{dep("d1"), clamp("c1")}, "d1"},
+		{"two clamps", []pullCommit{dep("d1"), dep("d2"), clamp("c1"), clamp("c2")}, "d2"},
+		{"no clamp", []pullCommit{dep("d1")}, ""},
+		{"only clamp", []pullCommit{clamp("c1")}, ""},
+		{"person after clamp", []pullCommit{dep("d1"), clamp("c1"), makePullCommit("h", "alice", "User", "edit")}, ""},
+		{"person before clamp", []pullCommit{dep("d1"), makePullCommit("h", "alice", "User", "edit"), clamp("c1")}, ""},
+		{"person using the headline", []pullCommit{dep("d1"), makePullCommit("h", "alice", "User", clampCommitHeadline)}, ""},
+		{"no author", []pullCommit{{SHA: "x"}, clamp("c1")}, ""},
+	}
+	for _, tc := range cases {
+		got, ok := clampedDependabotTip(tc.commits)
+		if got != tc.want || ok != (tc.want != "") {
+			t.Errorf("%s: got %q %v, want %q", tc.name, got, ok, tc.want)
+		}
+	}
+}
+
+func TestClampDependabotResetRefusedOrHeadMoved(t *testing.T) {
+	env := newClampTestEnv(t, 20)
+	const repoName = "mvdatacenter/app"
+	env.gh.repos = []map[string]any{repo(repoName, false)}
+	env.gh.prs[repoName] = []pullRequest{
+		makePR(60, dependabotLogin, repoName, repoName, "dependabot/refused", "clamp-60", "b"),
+	}
+	conflicting := false
+	env.gh.mergeable[repoName+"#60"] = &conflicting
+	env.gh.prFiles[repoName+"#60"] = []pullFile{{Filename: "package.json", Status: "modified"}, {Filename: "yarn.lock", Status: "modified"}}
+	env.gh.prCommits[repoName+"#60"] = []pullCommit{
+		makePullCommit("dep-60", dependabotLogin, "Bot", "build(deps): bump x"),
+		makePullCommit("clamp-60", "clamp-app[bot]", "Bot", clampCommitHeadline),
+	}
+
+	env.gh.rejectNextRef422 = true
+	if err := env.run.run(context.Background()); err != nil {
+		t.Fatalf("a refused reset failed the pass: %v", err)
+	}
+	if len(env.gh.refUpdates) != 0 {
+		t.Fatalf("ref updates = %+v, want none after the refusal", env.gh.refUpdates)
+	}
+
+	env.gh.headMovedTo = "rebased-60"
+	if err := env.run.run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(env.gh.refUpdates) != 0 {
+		t.Fatalf("ref updates = %+v, want none while the head moved under the read", env.gh.refUpdates)
+	}
+
+	env.gh.headMovedTo = ""
+	if err := env.run.run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(env.gh.refUpdates) != 1 || env.gh.refUpdates[0].SHA != "dep-60" || !env.gh.refUpdates[0].Force {
+		t.Fatalf("ref updates = %+v, want the reset to dep-60 on the next pass", env.gh.refUpdates)
+	}
+}
+
+func TestClampDependabotFailsPassOnBranchDependabotLeftConflicting(t *testing.T) {
+	env := newClampTestEnv(t, 20)
+	const repoName = "mvdatacenter/app"
+	env.gh.repos = []map[string]any{repo(repoName, false)}
+	fresh := makePR(70, dependabotLogin, repoName, repoName, "dependabot/fresh", "dep-70", "b")
+	stale := makePR(71, dependabotLogin, repoName, repoName, "dependabot/stale", "dep-71", "b")
+	edited := makePR(72, dependabotLogin, repoName, repoName, "dependabot/edited", "human-72", "b")
+	stale.UpdatedAt = time.Now().Add(-25 * time.Hour)
+	edited.UpdatedAt = stale.UpdatedAt
+	env.gh.prs[repoName] = []pullRequest{fresh, stale, edited}
+	conflicting := false
+	for _, n := range []int{70, 71, 72} {
+		key := fmt.Sprintf("%s#%d", repoName, n)
+		env.gh.mergeable[key] = &conflicting
+		env.gh.prFiles[key] = []pullFile{{Filename: "package.json", Status: "modified"}, {Filename: "yarn.lock", Status: "modified"}}
+	}
+	env.gh.prCommits[repoName+"#70"] = []pullCommit{makePullCommit("dep-70", dependabotLogin, "Bot", "build(deps): bump x")}
+	env.gh.prCommits[repoName+"#71"] = []pullCommit{makePullCommit("dep-71", dependabotLogin, "Bot", "build(deps): bump y")}
+	env.gh.prCommits[repoName+"#72"] = []pullCommit{
+		makePullCommit("dep-72", dependabotLogin, "Bot", "build(deps): bump z"),
+		makePullCommit("human-72", "alice", "User", "edit"),
+	}
+
+	err := env.run.run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), repoName+"#71") || strings.Contains(err.Error(), "#70") || strings.Contains(err.Error(), "#72") || !strings.Contains(err.Error(), "24h") {
+		t.Fatalf("err = %v, want a pass failure naming only %s#71 and the 24h wait", err, repoName)
+	}
+	if len(env.gh.refUpdates) != 0 {
+		t.Fatalf("ref updates = %+v, want none", env.gh.refUpdates)
+	}
+
+	env.gh.prs[repoName] = []pullRequest{fresh, edited}
+	if err := env.run.run(context.Background()); err != nil {
+		t.Fatalf("pass failed with no stale Dependabot branch: %v", err)
+	}
+}
+
+func TestDependabotClampRebaseWaitDefault(t *testing.T) {
+	for _, tc := range []struct {
+		in, want int
+		ok       bool
+	}{{0, defaultRebaseWaitHours, true}, {6, 6, true}, {-1, 0, false}} {
+		c := DependabotClampConfig{RebaseWaitHours: tc.in}
+		err := c.validateRebaseWait()
+		if (err == nil) != tc.ok || (tc.ok && c.RebaseWaitHours != tc.want) {
+			t.Errorf("rebaseWaitHours %d: got %d err=%v, want %d ok=%v", tc.in, c.RebaseWaitHours, err, tc.want, tc.ok)
+		}
+	}
+}
+
+// See docs/configuration.md, "Clamping Dependabot lockfiles", step 4.
 func TestClampDependabotRelocksHeldEntryInheritedFromBase(t *testing.T) {
 	t.Run("yarn.lock", func(t *testing.T) {
 		env := newClampTestEnv(t, 20)
