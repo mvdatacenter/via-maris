@@ -380,7 +380,11 @@ func (r *clampRun) releaseConflictingPR(ctx context.Context, fullName string, pr
 	if err != nil {
 		return false, false, "", err
 	}
-	if cur.Mergeable == nil || *cur.Mergeable {
+	if cur.Mergeable == nil {
+		log.Printf("clamp-dependabot: %s#%d: GitHub has not yet computed whether it merges into %s, will re-read on next pass", fullName, pr.Number, pr.Base.Ref)
+		return true, false, "skipped", nil
+	}
+	if *cur.Mergeable {
 		return false, false, "", nil
 	}
 	if cur.Head.SHA != pr.Head.SHA {
