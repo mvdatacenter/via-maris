@@ -437,7 +437,11 @@ func newMockClampGitHub(t *testing.T, key *rsa.PublicKey) (*mockClampGitHub, *ht
 			num := strings.TrimPrefix(sub, "pulls/")
 			for _, pr := range m.prs[repoName] {
 				if fmt.Sprintf("%d", pr.Number) == num {
-					pr.Mergeable = m.mergeable[repoName+"#"+num]
+					clean := true
+					pr.Mergeable = &clean
+					if v, ok := m.mergeable[repoName+"#"+num]; ok {
+						pr.Mergeable = v
+					}
 					if m.headMovedTo != "" {
 						pr.Head.SHA = m.headMovedTo
 					}
@@ -1368,6 +1372,74 @@ func TestClampDependabotReleasesClampedPRWhoseBaseMoved(t *testing.T) {
 	}
 	if lock := clamp.Files["roles/proxy/files/yarn.lock"]; !strings.Contains(lock, `version "6.1.2"`) || strings.Contains(lock, "6.1.3") {
 		t.Errorf("clamped lockfile does not pin served pez 6.1.2:\n%s", lock)
+	}
+}
+
+func TestClampDependabotWaitsWhileMergeabilityIsUnknown(t *testing.T) {
+	env := newClampTestEnv(t, 20)
+	hapi := env.reg.add(t, "@hapi/hapi", "21.4.12", 35*day, map[string]string{"@hapi/pez": "^6.1.2"})
+	env.reg.add(t, "@hapi/pez", "6.1.2", 60*day, nil)
+	pezHeld := env.reg.add(t, "@hapi/pez", "6.1.3", 2*day, nil)
+
+	pkgJSON := `{"dependencies":{"@hapi/hapi":"^21.4.12"}}`
+	heldLock := fmt.Sprintf(`# yarn lockfile v1
+
+"@hapi/hapi@^21.4.12":
+  version "21.4.12"
+  resolved "https://registry.yarnpkg.com/@hapi/hapi/-/hapi-21.4.12.tgz#%s"
+  integrity %s
+  dependencies:
+    "@hapi/pez" "^6.1.2"
+
+"@hapi/pez@^6.1.2":
+  version "6.1.3"
+  resolved "https://registry.yarnpkg.com/@hapi/pez/-/pez-6.1.3.tgz#%s"
+  integrity %s
+`, hapi.shasum, hapi.integrity, pezHeld.shasum, pezHeld.integrity)
+
+	const repoName = "mvdatacenter/app"
+	const ref = "dependabot/npm_and_yarn/roles/proxy/files/hapi/hapi-21.4.12"
+	env.gh.repos = []map[string]any{repo(repoName, false)}
+	env.gh.prs[repoName] = []pullRequest{makePR(52, dependabotLogin, repoName, repoName, ref, "dep-sha", "base-sha")}
+	env.gh.mergeable[repoName+"#52"] = nil
+	env.gh.prFiles[repoName+"#52"] = []pullFile{
+		{Filename: "roles/proxy/files/package.json", Status: "modified"},
+		{Filename: "roles/proxy/files/yarn.lock", Status: "modified"},
+	}
+	env.gh.prCommits[repoName+"#52"] = []pullCommit{
+		makePullCommit("dep-sha", dependabotLogin, "Bot", "build(deps): bump @hapi/hapi in /roles/proxy/files"),
+	}
+	for _, sha := range []string{"dep-sha", "base-sha"} {
+		env.gh.files[repoName+"@"+sha+":roles/proxy/files/package.json"] = pkgJSON
+		env.gh.files[repoName+"@"+sha+":roles/proxy/files/yarn.lock"] = heldLock
+	}
+
+	if err := env.run.run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(env.gh.refUpdates) != 0 {
+		t.Fatalf("ref updates = %+v, want none while GitHub has not computed mergeability", env.gh.refUpdates)
+	}
+	if c := env.gh.comments[repoName+"#52"]; len(c) != 0 {
+		t.Errorf("got comments %v, want none", c)
+	}
+
+	conflicting := false
+	env.gh.mergeable[repoName+"#52"] = &conflicting
+	if err := env.run.run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(env.gh.refUpdates) != 0 {
+		t.Fatalf("ref updates = %+v, want none on a conflicting branch carrying only Dependabot's commit", env.gh.refUpdates)
+	}
+
+	clean := true
+	env.gh.mergeable[repoName+"#52"] = &clean
+	if err := env.run.run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(env.gh.refUpdates) != 1 || env.gh.refUpdates[0].Parent != "dep-sha" || env.gh.refUpdates[0].Force {
+		t.Fatalf("ref updates = %+v, want one clamp commit on dep-sha once the branch merges cleanly", env.gh.refUpdates)
 	}
 }
 
