@@ -1335,12 +1335,20 @@ func TestClampDependabotReleasesClampedPRWhoseBaseMoved(t *testing.T) {
 	if got := env.gh.refUpdates[0]; got.Ref != ref || got.SHA != "dep-sha" || !got.Force {
 		t.Fatalf("ref update = %+v, want %s forced back to Dependabot's dep-sha", got, ref)
 	}
-	for _, n := range []int{52, 53, 54} {
-		if c := env.gh.comments[fmt.Sprintf("%s#%d", repoName, n)]; len(c) != 0 {
-			t.Errorf("#%d got comments %v, want none", n, c)
+	for _, want := range []struct {
+		pr   int
+		head string
+	}{{52, "dep-sha"}, {54, "dep-54"}} {
+		c := env.gh.comments[fmt.Sprintf("%s#%d", repoName, want.pr)]
+		if len(c) != 1 || !strings.HasPrefix(c[0].Body, dependabotRebaseCommand+"\n") || !strings.Contains(c[0].Body, rebaseMarkerPrefix+want.head+" -->") {
+			t.Errorf("#%d comments = %+v, want one %s comment for %s", want.pr, c, dependabotRebaseCommand, want.head)
 		}
 	}
+	if c := env.gh.comments[repoName+"#53"]; len(c) != 0 {
+		t.Errorf("#53 got comments %v, want none on a branch with human edits", c)
+	}
 
+	env.gh.prs[repoName][0].Head.SHA = "dep-sha"
 	env.gh.prCommits[repoName+"#52"] = env.gh.prCommits[repoName+"#52"][:1]
 	env.gh.files[repoName+"@dep-sha:roles/proxy/files/package.json"] = pkgJSON
 	env.gh.files[repoName+"@dep-sha:roles/proxy/files/yarn.lock"] = heldLock
@@ -1349,6 +1357,11 @@ func TestClampDependabotReleasesClampedPRWhoseBaseMoved(t *testing.T) {
 	}
 	if len(env.gh.refUpdates) != 1 {
 		t.Fatalf("second pass wrote %+v, want nothing while #52 waits for Dependabot", env.gh.refUpdates[1:])
+	}
+	for _, n := range []int{52, 54} {
+		if c := env.gh.comments[fmt.Sprintf("%s#%d", repoName, n)]; len(c) != 1 {
+			t.Errorf("#%d got %d comments after second pass, want 1 deduplicated rebase request", n, len(c))
+		}
 	}
 
 	baseAfterRevert := lockWithPez("6.1.2", pezServed)
@@ -1533,12 +1546,31 @@ func TestClampDependabotFailsPassOnBranchDependabotLeftConflicting(t *testing.T)
 		makePullCommit("human-72", "alice", "User", "edit"),
 	}
 
+	if err := env.run.run(context.Background()); err != nil {
+		t.Fatalf("first pass on conflicting Dependabot branches failed before requesting rebase: %v", err)
+	}
+	for _, want := range []struct {
+		pr   int
+		head string
+	}{{70, "dep-70"}, {71, "dep-71"}} {
+		c := env.gh.comments[fmt.Sprintf("%s#%d", repoName, want.pr)]
+		if len(c) != 1 || !strings.HasPrefix(c[0].Body, dependabotRebaseCommand+"\n") || !strings.Contains(c[0].Body, rebaseMarkerPrefix+want.head+" -->") {
+			t.Fatalf("#%d comments = %+v, want one %s comment for %s", want.pr, c, dependabotRebaseCommand, want.head)
+		}
+	}
+	if c := env.gh.comments[repoName+"#72"]; len(c) != 0 {
+		t.Fatalf("#72 got comments %+v, want none on a branch with human edits", c)
+	}
+
 	err := env.run.run(context.Background())
 	if err == nil || !strings.Contains(err.Error(), repoName+"#71") || strings.Contains(err.Error(), "#70") || strings.Contains(err.Error(), "#72") || !strings.Contains(err.Error(), "24h") {
 		t.Fatalf("err = %v, want a pass failure naming only %s#71 and the 24h wait", err, repoName)
 	}
 	if len(env.gh.refUpdates) != 0 {
 		t.Fatalf("ref updates = %+v, want none", env.gh.refUpdates)
+	}
+	if c := env.gh.comments[repoName+"#71"]; len(c) != 1 {
+		t.Fatalf("#71 got %d comments after second pass, want 1", len(c))
 	}
 
 	env.gh.prs[repoName] = []pullRequest{fresh, edited}
