@@ -457,6 +457,7 @@ func formatClampCommitMessage(clamped []string) string {
 		b.WriteString(line)
 		b.WriteByte('\n')
 	}
+	b.WriteString("\n[dependabot skip]\n")
 	return b.String()
 }
 
