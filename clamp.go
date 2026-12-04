@@ -21,8 +21,6 @@ import (
 )
 
 const clampMarkerPrefix = "<!-- via-maris-clamp: head="
-const rebaseMarkerPrefix = "<!-- via-maris-rebase: head="
-const dependabotRebaseCommand = "@dependabot rebase"
 
 type DependabotClampConfig struct {
 	Gateway  string `json:"gateway"`
@@ -399,14 +397,6 @@ func (r *clampRun) releaseConflictingPR(ctx context.Context, fullName string, pr
 	}
 	target, ok := clampedDependabotTip(commits)
 	if !ok && allDependabot(commits) {
-		requested, err := r.requestDependabotRebase(ctx, fullName, pr.Number, cur.Head.SHA)
-		if err != nil {
-			return false, false, "", err
-		}
-		if requested {
-			log.Printf("clamp-dependabot: %s#%d: conflicts with %s; requested %s for %s", fullName, pr.Number, pr.Base.Ref, dependabotRebaseCommand, cur.Head.SHA)
-			return true, true, "commented", nil
-		}
 		if r.now().Sub(cur.UpdatedAt) > time.Duration(r.cfg.RebaseWaitHours)*time.Hour {
 			log.Printf("clamp-dependabot: %s#%d: conflicts with %s and Dependabot has not rebased it since %s", fullName, pr.Number, pr.Base.Ref, cur.UpdatedAt.Format(time.RFC3339))
 			return true, false, "stuck", nil
@@ -426,29 +416,8 @@ func (r *clampRun) releaseConflictingPR(ctx context.Context, fullName string, pr
 	if err != nil {
 		return false, false, "", err
 	}
-	if _, err := r.requestDependabotRebase(ctx, fullName, pr.Number, target); err != nil {
-		return false, false, "", err
-	}
-	log.Printf("clamp-dependabot: %s#%d: conflicts with %s; reset %s from %s to Dependabot's %s and requested %s", fullName, pr.Number, pr.Base.Ref, pr.Head.Ref, pr.Head.SHA, target, dependabotRebaseCommand)
+	log.Printf("clamp-dependabot: %s#%d: conflicts with %s; reset %s from %s to Dependabot's %s so Dependabot can rebase", fullName, pr.Number, pr.Base.Ref, pr.Head.Ref, pr.Head.SHA, target)
 	return true, true, "reset", nil
-}
-
-func (r *clampRun) requestDependabotRebase(ctx context.Context, fullName string, prNumber int, headSHA string) (bool, error) {
-	comments, err := r.gh.issueComments(ctx, fullName, prNumber)
-	if err != nil {
-		return false, err
-	}
-	exactMarker := fmt.Sprintf("%s%s -->", rebaseMarkerPrefix, headSHA)
-	for _, c := range comments {
-		if strings.Contains(c.Body, exactMarker) {
-			return false, nil
-		}
-	}
-	body := fmt.Sprintf("%s\n\n%s\n", dependabotRebaseCommand, exactMarker)
-	if err := r.gh.createIssueComment(ctx, fullName, prNumber, body); err != nil {
-		return false, err
-	}
-	return true, nil
 }
 
 func clampedDependabotTip(commits []pullCommit) (string, bool) {
