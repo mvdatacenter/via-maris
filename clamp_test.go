@@ -768,6 +768,9 @@ brand-new-dep@^1.0.0:
 	if upd.Parent != "head-sha-1" {
 		t.Errorf("commit parent = %q, want head-sha-1", upd.Parent)
 	}
+	if !strings.Contains(upd.Msg, "[dependabot skip]") {
+		t.Errorf("commit message %q missing [dependabot skip] marker", upd.Msg)
+	}
 	if len(upd.Files) != 1 {
 		t.Fatalf("committed files = %v, want only yarn.lock (package.json untouched)", upd.Files)
 	}
