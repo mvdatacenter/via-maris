@@ -490,6 +490,25 @@ func TestWebProxyAnswersAFailedLookupWithBadGateway(t *testing.T) {
 	wantContains(t, env.scrape(t), `via_maris_web_requests_total{verdict="failed",reason="upstream_error"} 1`+"\n")
 }
 
+type deadHijacker struct{ http.ResponseWriter }
+
+func (deadHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	near, far := net.Pipe()
+	far.Close()
+	return near, bufio.NewReadWriter(bufio.NewReader(near), bufio.NewWriter(near)), nil
+}
+
+func TestWebProxyReportsAFailedConnectAnswer(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.NotFoundHandler())
+	defer upstream.Close()
+	env := newWebProxyEnv(t, upstream, nil)
+	env.proxy.ServeHTTP(deadHijacker{httptest.NewRecorder()}, httptest.NewRequest(http.MethodConnect, "served.example:443", nil))
+	line := env.log.next(t)
+	if line["verdict"] != "failed" || line["reason"] != "upstream_error" || !strings.HasPrefix(line["detail"].(string), "answering the CONNECT") {
+		t.Errorf("log line %v, want failed upstream_error answering the CONNECT", line)
+	}
+}
+
 func TestWebProxyServesConnectToTheCheckedAddress(t *testing.T) {
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "tls read of %s%s", r.Host, r.URL.Path)
