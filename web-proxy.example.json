@@ -1,0 +1,7 @@
+{
+  "listen": ":3128",
+  "metricsListen": ":9128",
+  "gatewayConfig": "/etc/via-maris/config.json",
+  "unfrontedRegistries": "/etc/via-maris/unfronted-registries.json",
+  "refusalNote": "packages come through via-maris"
+}

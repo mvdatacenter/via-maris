@@ -12,6 +12,8 @@ A version listed as malicious in published advisory data is refused, and so is a
 
 `via-maris clamp-dependabot` clamps held npm versions in open Dependabot pull requests' lockfiles back to versions the gateway serves.
 
+`via-maris web-proxy` is a logged forward proxy for web reads that refuses every registry and tool-download host, and every cluster, LAN and private destination, so packages still come through the gateway.
+
 The gateway keeps nothing that cannot be fetched again from upstream. Its behaviour comes entirely from configuration: the list of upstream registries it fronts and the policy applied to each.
 
 The name comes from the Via Maris, the Way of the Sea, the ancient road from Egypt through Galilee to Damascus.
