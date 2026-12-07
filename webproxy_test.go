@@ -633,6 +633,39 @@ func TestWebProxyCountsASilentClientAsAFailure(t *testing.T) {
 	wantContains(t, scrape, `via_maris_web_requests_total{verdict="failed",reason="client_error"} 1`+"\n")
 }
 
+func TestWebProxyCountsAStalledClientHelloAsAFailure(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.NotFoundHandler())
+	defer upstream.Close()
+	for name, c := range map[string]struct {
+		closeWrite bool
+		detail     string
+	}{
+		"stalls": {false, "the client sent 3 bytes of a ClientHello and then nothing within 100ms"},
+		"closes": {true, "the client closed the tunnel after 3 bytes of a ClientHello"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newWebProxyEnv(t, upstream, nil)
+			env.proxy.helloTimeout = 100 * time.Millisecond
+			resp, _, conn, br := env.send(t, connectReq("served.example:443"))
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("CONNECT status %d, want 200", resp.StatusCode)
+			}
+			conn.SetDeadline(time.Now().Add(30 * time.Second))
+			conn.Write([]byte{0x16, 0x03, 0x01})
+			if c.closeWrite {
+				conn.(*net.TCPConn).CloseWrite()
+			}
+			io.ReadAll(br)
+			line := env.log.next(t)
+			if line["verdict"] != "failed" || line["reason"] != "client_error" {
+				t.Errorf("log line %v, want failed client_error", line)
+			}
+			wantContains(t, fmt.Sprint(line["detail"]), c.detail)
+			wantContains(t, env.scrape(t), `via_maris_web_requests_total{verdict="refused",reason="not_tls"} 0`+"\n")
+		})
+	}
+}
+
 func echClientHello(t *testing.T, outerName string) []byte {
 	t.Helper()
 	near, far := net.Pipe()
@@ -719,7 +752,7 @@ func TestWebProxyChecksTheOuterNameOfAnEncryptedClientHello(t *testing.T) {
 		"registry":     {"files.pythonhosted.org", "a registry or tool-download host"},
 		"private name": {"router.lan", "a name under .lan"},
 		"single label": {"workspace", "a single-label name"},
-		"no name":      {"", "no server name"},
+		"no name":      {"", "with no outer server name"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			resp, _, conn, br := env.send(t, connectReq("served.example:443"))
@@ -737,7 +770,7 @@ func TestWebProxyChecksTheOuterNameOfAnEncryptedClientHello(t *testing.T) {
 			if line["verdict"] != "refused" || line["reason"] != "sni_mismatch" {
 				t.Errorf("log line %v, want refused sni_mismatch", line)
 			}
-			wantContains(t, fmt.Sprint(line["detail"]), "encrypted client hello, outer server name")
+			wantContains(t, fmt.Sprint(line["detail"]), "encrypted client hello")
 			wantContains(t, fmt.Sprint(line["detail"]), c.detail)
 		})
 	}

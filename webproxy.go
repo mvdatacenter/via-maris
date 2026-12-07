@@ -450,6 +450,9 @@ func (p *webProxy) connect(w http.ResponseWriter, r *http.Request, e *webEntry) 
 	defer client.Close()
 	if !p.track(client, upstream) {
 		p.finish(e, "failed", "shutdown", "the proxy is shutting down")
+		client.SetWriteDeadline(time.Now().Add(time.Second))
+		brw.WriteString("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+		brw.Flush()
 		return
 	}
 	defer p.untrack(client, upstream)
@@ -482,6 +485,15 @@ func (p *webProxy) connect(w http.ResponseWriter, r *http.Request, e *webEntry) 
 	case hello.Len() == 0:
 		p.finish(e, "failed", "client_error", "the client closed the tunnel before sending anything")
 		return
+	case read.err != nil && p.shuttingDown():
+		p.finish(e, "failed", "shutdown", "the proxy shut down while the client was sending its ClientHello")
+		return
+	case errors.As(read.err, &timeout) && timeout.Timeout():
+		p.finish(e, "failed", "client_error", fmt.Sprintf("the client sent %d bytes of a ClientHello and then nothing within %s", hello.Len(), p.helloTimeout))
+		return
+	case read.err != nil:
+		p.finish(e, "failed", "client_error", fmt.Sprintf("the client closed the tunnel after %d bytes of a ClientHello", hello.Len()))
+		return
 	case !isTLS:
 		p.finish(e, "refused", "not_tls", "the tunnel did not open with a TLS ClientHello")
 		return
@@ -489,6 +501,9 @@ func (p *webProxy) connect(w http.ResponseWriter, r *http.Request, e *webEntry) 
 		name = "server name " + name + ", with an encrypted client hello extension"
 	case normalizeHost(name) == e.host:
 		name = "server name " + name
+	case ech && name == "":
+		p.finish(e, "refused", "sni_mismatch", "encrypted client hello with no outer server name")
+		return
 	case ech:
 		if r := p.nameRefusal(normalizeHost(name)); r != nil {
 			p.finish(e, "refused", "sni_mismatch", "encrypted client hello, outer server name "+shown+": "+r.says)
@@ -784,7 +799,8 @@ func (c *countingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	activity := &tunnelActivity{idle: c.p.idleTimeout}
 	activity.touch()
 	counted := &countingConn{Conn: &idleConn{conn, activity}, w: c}
-	return counted, bufio.NewReadWriter(bufio.NewReader(io.MultiReader(brw.Reader, counted)), bufio.NewWriter(counted)), nil
+	buffered := io.LimitReader(brw.Reader, int64(brw.Reader.Buffered()))
+	return counted, bufio.NewReadWriter(bufio.NewReader(io.MultiReader(buffered, counted)), bufio.NewWriter(counted)), nil
 }
 
 type countingConn struct {
@@ -876,9 +892,11 @@ func webProxyMain(path string) error {
 	}
 	shutdown, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	err = p.shutdown(shutdown, srv)
+	if err := p.shutdown(shutdown, srv); err != nil {
+		log.Printf("web-proxy: shutdown cut short: %v", err)
+	}
 	metricsSrv.Shutdown(shutdown)
-	return err
+	return nil
 }
 
 func (p *webProxy) shutdown(ctx context.Context, srv *http.Server) error {
