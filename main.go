@@ -369,6 +369,12 @@ func newUpstreamClient() *http.Client {
 	}}
 }
 
+func runSubcommand(name string, run func() error) {
+	if err := run(); err != nil {
+		log.Fatalf("%s: %v", name, err)
+	}
+}
+
 func main() {
 	client := newUpstreamClient()
 	if len(os.Args) == 3 && os.Args[1] == "recheck" {
@@ -395,8 +401,12 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) == 3 && os.Args[1] == "web-proxy" {
+		runSubcommand("web-proxy", func() error { return webProxyMain(os.Args[2]) })
+		return
+	}
 	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: via-maris <config.json>\n       via-maris recheck <recheck.json>\n       via-maris egress-observe <egress-observe.json>\n       via-maris hold-lag <hold-lag.json> [YYYY-MM]\n       via-maris clamp-dependabot <dependabot-clamp.json>")
+		fmt.Fprintln(os.Stderr, "usage: via-maris <config.json>\n       via-maris recheck <recheck.json>\n       via-maris egress-observe <egress-observe.json>\n       via-maris hold-lag <hold-lag.json> [YYYY-MM]\n       via-maris clamp-dependabot <dependabot-clamp.json>\n       via-maris web-proxy <web-proxy.json>")
 		os.Exit(2)
 	}
 	cfg, err := loadConfig(os.Args[1])

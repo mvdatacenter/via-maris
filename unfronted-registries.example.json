@@ -1,0 +1,28 @@
+{
+  "registries": [
+    {"host": "registry-1.docker.io", "route": "images come through the image mirror"},
+    {"host": "auth.docker.io", "route": "Docker Hub token service; images come through the image mirror"},
+    {"host": "index.docker.io", "route": "images come through the image mirror"},
+    {"host": "production.cloudfront.docker.com", "route": "Docker Hub blobs; images come through the image mirror"},
+    {"host": "production.cloudflare.docker.com", "route": "Docker Hub blobs; images come through the image mirror"},
+    {"host": "ghcr.io", "route": "images come through the image mirror"},
+    {"host": "pkg-containers.githubusercontent.com", "route": "GitHub container blobs; images come through the image mirror"},
+    {"host": "quay.io", "route": "a registry the image mirror does not front yet"},
+    {"host": "cdn01.quay.io", "route": "a registry the image mirror does not front yet"},
+    {"host": "gcr.io", "route": "a registry the image mirror does not front yet"},
+    {"host": "registry.k8s.io", "route": "a registry the image mirror does not front yet"},
+    {"host": "registry.terraform.io", "route": "Terraform providers, until via-maris serves them as a network mirror"},
+    {"host": "releases.hashicorp.com", "route": "Terraform providers and binaries, until via-maris serves them as a network mirror"},
+    {"host": "deb.debian.org", "route": "Debian packages; via-maris fronts the Ubuntu archive alone"},
+    {"host": "release-assets.githubusercontent.com", "route": "GitHub release downloads; pinned files come through via-maris"},
+    {"host": "get.helm.sh", "route": "Helm binaries; pinned files come through via-maris"},
+    {"host": "cdn.playwright.dev", "route": "Playwright browsers; pinned files come through via-maris"},
+    {"host": "playwright.download.prss.microsoft.com", "route": "Playwright browsers; pinned files come through via-maris"},
+    {"host": "crates.io", "route": "Rust crates, which no upstream fronts yet"},
+    {"host": "static.crates.io", "route": "Rust crates, which no upstream fronts yet"},
+    {"host": "index.crates.io", "route": "Rust crates, which no upstream fronts yet"},
+    {"host": "rubygems.org", "route": "Ruby gems, which no upstream fronts yet"},
+    {"host": "plugins.gradle.org", "route": "Gradle plugins, which no upstream fronts yet"},
+    {"host": "releases.astral.sh", "route": "uv managed Python downloads; use an installed Python"}
+  ]
+}

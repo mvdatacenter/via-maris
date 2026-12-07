@@ -1,6 +1,6 @@
 # Configuring and pointing clients at via-maris
 
-`via-maris` is a single Go program built from the standard library alone. The gateway reads one JSON file, named as its only argument. [`config.example.json`](../config.example.json) carries every field. A configuration with an unknown field or one that fails validation stops the gateway at startup. `via-maris recheck <recheck.json>` runs the re-check instead, as [The re-check](#the-re-check) describes, `via-maris egress-observe <egress-observe.json>` the egress observer, as [The egress observer](#the-egress-observer) describes, `via-maris hold-lag <hold-lag.json> [YYYY-MM]` the monthly report, as [The hold-lag report](#the-hold-lag-report) describes, and `via-maris clamp-dependabot <dependabot-clamp.json>` the Dependabot lockfile clamp, as [Clamping Dependabot lockfiles](#clamping-dependabot-lockfiles) describes.
+`via-maris` is a single Go program built from the standard library alone. The gateway reads one JSON file, named as its only argument. [`config.example.json`](../config.example.json) carries every field. A configuration with an unknown field or one that fails validation stops the gateway at startup. `via-maris recheck <recheck.json>` runs the re-check instead, as [The re-check](#the-re-check) describes, `via-maris egress-observe <egress-observe.json>` the egress observer, as [The egress observer](#the-egress-observer) describes, `via-maris hold-lag <hold-lag.json> [YYYY-MM]` the monthly report, as [The hold-lag report](#the-hold-lag-report) describes, `via-maris clamp-dependabot <dependabot-clamp.json>` the Dependabot lockfile clamp, as [Clamping Dependabot lockfiles](#clamping-dependabot-lockfiles) describes, and `via-maris web-proxy <web-proxy.json>` the forward proxy for web reads, as [The web proxy](#the-web-proxy) describes.
 
 ```
 go test ./...
@@ -164,6 +164,34 @@ It follows the relay over gRPC on unencrypted HTTP/2 for the policy verdicts and
 The lost-events counter holds the events the relay reports lost, labelled with where Cilium dropped them, by the `LostEventSource` names in Cilium v1.19.0's `api/v1/flow/flow.proto`: `PERF_EVENT_RING_BUFFER` (the agent fell behind the datapath), `OBSERVER_EVENTS_QUEUE` (Hubble's events queue was full), `HUBBLE_RING_BUFFER` (a reader fell behind Hubble's ring buffer) or `UNKNOWN_LOST_EVENT_SOURCE`. A source value past those four, such as one a later Cilium adds, is counted under `source="other"`, so the label never holds more than five values. All five show from the start at 0.
 
 The observer exits non-zero when the relay stream ends or sends a message it cannot parse, or when a policy is deleted, cannot be read, or changes to one it refuses, so each shows as the observer down.
+
+## The web proxy
+
+`via-maris web-proxy <web-proxy.json>` is a logged forward proxy for machines that read the open web but must fetch packages only through the gateway. It serves every web read except registries, tool downloads, and cluster, LAN and private destinations. [`web-proxy.example.json`](../web-proxy.example.json) carries every field: `listen`, the proxy's address (`:3128`); `metricsListen`, a separate address for `/metrics` and `/healthz`; `gatewayConfig`, the path of the gateway's own configuration; `unfrontedRegistries`, the path of the file below; and `refusalNote`, optional, the text that ends each refusal (`packages come through via-maris` when left out).
+
+It accepts two request forms: `CONNECT host:443`, and an absolute-form `http://` request to port 80. Any other port, scheme or request form is refused, so it carries no SSH, SMTP or database protocol. It decides each host in this order and refuses at the first match:
+
+1. an address literal, IPv4 or IPv6, including a name whose last label is numeric, such as `127.1` or `0x7f000001`;
+2. a single-label name, which only a search domain resolves;
+3. a name under `.cluster.local`, `.svc`, `.local`, `.lan`, `.internal`, `.invalid`, `.localhost` or `.home.arpa`;
+4. a registry or tool-download host, from the refused set below;
+5. a name that resolves to any address that is not global unicast: private, loopback, link-local, CGNAT (`100.64.0.0/10`), unique-local, unspecified (`0.0.0.0/8`, `::`), multicast, reserved (`240.0.0.0/4`), IPv4-mapped (`::ffff:0:0/96`) or NAT64 (`64:ff9b::/96`).
+
+Steps 1 to 4 decide by the name alone, so a refused name is never looked up. The proxy resolves an admitted name itself and dials only the addresses it checked, so a name that resolves elsewhere a moment later still reaches the checked address. Host names are compared lower-case with any trailing dot removed.
+
+A refusal answers 403 with `via-maris web-proxy: refused <host>: <reason>; <refusalNote>`. curl prints that body for an `http://` request. For a `CONNECT`, most clients print only the 403 status, and the reason is in the proxy's log. After a `CONNECT` is answered 200, the proxy reads the client's TLS ClientHello and closes the connection when its server name differs from the `CONNECT` host, or when the tunnel does not open with TLS, so a tunnel opened to an admitted name cannot speak to a refused one. The client sees an unexpected end of file, and the reason is in the log and the counter. A name that does not resolve, or an address that cannot be reached, is answered 502.
+
+The refused set is derived at start from two files. From the gateway's configuration it takes the host of every upstream's `url`, `files`, `index` and `sumdb`, every apt upstream's `hosts`, every pinned file's `url`, and every name the by-name front ends answer: `byName.npm.hosts` and the hosts of `byName.maven.listings`. The gateway's file is parsed strictly, as the gateway parses it, but not validated, so the proxy needs none of the gateway's store keys. [`unfronted-registries.example.json`](../unfronted-registries.example.json) is the second file. It names each registry or download host that no upstream fronts, with the route its content takes instead:
+
+```json
+{"registries": [{"host": "quay.io", "route": "a registry the image mirror does not front yet"}]}
+```
+
+Each `host` is a lower-case DNS name of two labels or more, listed once, and each `route` is required; the route is quoted in the refusal. A host both files name is refused once, with the gateway's reason. A proxy that cannot read or parse either file, or derives an empty set, exits non-zero instead of serving, because a proxy with nothing to refuse would carry every registry. A change to either file takes effect at the next start.
+
+A refusal by host name does not see inside a tunnel. A copy of a package at a general host, such as a CDN or a mirror, is served. So is a registry that shares a CDN with an admitted name, reached by opening the tunnel under the admitted name and sending the registry's `Host` header. And a request to any served host can carry data out. What the proxy stops is a configured client: every registry an installer names by default, every registry a lockfile records, and every download host in the set.
+
+Each request writes one JSON line to standard output with `time`, `client`, `method`, `host`, `verdict`, `reason`, `detail`, `bytes_up`, `bytes_down` and `ms`. A tunnel's line is written when the tunnel closes. `GET /metrics` on `metricsListen` serves `via_maris_web_requests_total{verdict,reason}`, where `verdict` is `served`, `refused` or `failed`, and `reason` is `connect`, `http`, `address_literal`, `single_label`, `private_name`, `private_address`, `sni_mismatch`, `not_tls`, `port` or `upstream_error`. A registry refusal is counted under `reason="registry"` with the refused `host` as a third label, so the counter holds one series per verdict and reason and one per refused host. Every series exists at 0 from the start, each refused host's included, so a host's first refusal is an increase that `increase()` reads, not a series first seen at 1. `GET /healthz` answers 200 with the size of the refused set.
 
 ## The hold-lag report
 
