@@ -299,6 +299,7 @@ type clampStats struct {
 	committed int
 	commented int
 	reset     int
+	merged    int
 	skipped   int
 }
 
@@ -345,7 +346,7 @@ func (r *clampRun) run(ctx context.Context) error {
 				continue
 			}
 			stats.scanned++
-			didWrite, action, err := r.processPR(ctx, repo.FullName, pr, lockfiles)
+			didWrite, action, err := r.processPR(ctx, repo.FullName, pr, files, lockfiles)
 			if err != nil {
 				return err
 			}
@@ -359,6 +360,8 @@ func (r *clampRun) run(ctx context.Context) error {
 				stats.commented++
 			case "reset":
 				stats.reset++
+			case "merged":
+				stats.merged++
 			case "stuck":
 				stuck = append(stuck, fmt.Sprintf("%s#%d", repo.FullName, pr.Number))
 				stats.skipped++
@@ -367,8 +370,8 @@ func (r *clampRun) run(ctx context.Context) error {
 			}
 		}
 	}
-	log.Printf("clamp-dependabot: scanned %d pull requests, committed %d, commented %d, reset %d, skipped %d",
-		stats.scanned, stats.committed, stats.commented, stats.reset, stats.skipped)
+	log.Printf("clamp-dependabot: scanned %d pull requests, committed %d, commented %d, reset %d, merged %d, skipped %d",
+		stats.scanned, stats.committed, stats.commented, stats.reset, stats.merged, stats.skipped)
 	if len(stuck) > 0 {
 		return fmt.Errorf("Dependabot has not rebased %d conflicting pull request(s) carrying only its own commits within %dh: %s",
 			len(stuck), r.cfg.RebaseWaitHours, strings.Join(stuck, ", "))
@@ -407,8 +410,8 @@ func eligibleLockfiles(files []pullFile) []pullFile {
 	return locks
 }
 
-func (r *clampRun) processPR(ctx context.Context, fullName string, pr pullRequest, lockfiles []pullFile) (bool, string, error) {
-	if handled, wrote, action, err := r.releaseConflictingPR(ctx, fullName, pr); err != nil || handled {
+func (r *clampRun) processPR(ctx context.Context, fullName string, pr pullRequest, files, lockfiles []pullFile) (bool, string, error) {
+	if handled, wrote, action, err := r.releaseConflictingPR(ctx, fullName, pr, files); err != nil || handled {
 		return wrote, action, err
 	}
 	updates := map[string]string{}
@@ -506,7 +509,7 @@ const dependabotLogin = "dependabot[bot]"
 
 // Why a conflicting pull request is reset rather than clamped: docs/configuration.md,
 // "Clamping Dependabot lockfiles", step 3.
-func (r *clampRun) releaseConflictingPR(ctx context.Context, fullName string, pr pullRequest) (handled, wrote bool, action string, err error) {
+func (r *clampRun) releaseConflictingPR(ctx context.Context, fullName string, pr pullRequest, files []pullFile) (handled, wrote bool, action string, err error) {
 	cur, err := r.gh.pullRequest(ctx, fullName, pr.Number)
 	if err != nil {
 		return false, false, "", err
@@ -528,8 +531,19 @@ func (r *clampRun) releaseConflictingPR(ctx context.Context, fullName string, pr
 	}
 	target, ok := clampedDependabotTip(commits)
 	if !ok && allDependabot(commits) {
-		if r.now().Sub(cur.UpdatedAt) > time.Duration(r.cfg.RebaseWaitHours)*time.Hour {
-			log.Printf("clamp-dependabot: %s#%d: conflicts with %s and Dependabot has not rebased it since %s", fullName, pr.Number, pr.Base.Ref, cur.UpdatedAt.Format(time.RFC3339))
+		merged, err := r.mergeBaseIntoDependabotPR(ctx, fullName, cur, files)
+		if err != nil {
+			return false, false, "", err
+		}
+		if merged {
+			return true, true, "merged", nil
+		}
+		changed, err := r.headChangedAt(ctx, fullName, cur, commits)
+		if err != nil {
+			return false, false, "", err
+		}
+		if r.now().Sub(changed) > time.Duration(r.cfg.RebaseWaitHours)*time.Hour {
+			log.Printf("clamp-dependabot: %s#%d: conflicts with %s and Dependabot has not rebased it since %s", fullName, pr.Number, pr.Base.Ref, changed.Format(time.RFC3339))
 			return true, false, "stuck", nil
 		}
 		log.Printf("clamp-dependabot: %s#%d: conflicts with %s, waiting for Dependabot to rebase %s", fullName, pr.Number, pr.Base.Ref, cur.Head.SHA)
@@ -576,7 +590,8 @@ func isClampCommit(c pullCommit) bool {
 		return false
 	}
 	headline, _, _ := strings.Cut(c.Commit.Message, "\n")
-	return strings.TrimSpace(headline) == clampCommitHeadline
+	headline = strings.TrimSpace(headline)
+	return headline == clampCommitHeadline || headline == mergeCommitHeadline
 }
 
 func formatClampCommitMessage(clamped []string) string {
