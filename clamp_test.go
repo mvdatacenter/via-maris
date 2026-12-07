@@ -355,6 +355,8 @@ type mockClampGitHub struct {
 	trees            map[string]map[string]string
 	blobs            map[string]string
 	comments         map[string][]issueComment
+	compare          map[string][2]string
+	events           map[string][]issueEvent
 	refUpdates       []mockRefUpdate
 	rejectNextRef422 bool
 	headMovedTo      string
@@ -363,13 +365,14 @@ type mockClampGitHub struct {
 }
 
 type mockRefUpdate struct {
-	Repo   string
-	Ref    string
-	SHA    string
-	Force  bool
-	Parent string
-	Files  map[string]string
-	Msg    string
+	Repo    string
+	Ref     string
+	SHA     string
+	Force   bool
+	Parent  string
+	Parents []string
+	Files   map[string]string
+	Msg     string
 }
 
 func newMockClampGitHub(t *testing.T, key *rsa.PublicKey) (*mockClampGitHub, *httptest.Server) {
@@ -385,6 +388,8 @@ func newMockClampGitHub(t *testing.T, key *rsa.PublicKey) (*mockClampGitHub, *ht
 		trees:     map[string]map[string]string{},
 		blobs:     map[string]string{},
 		comments:  map[string][]issueComment{},
+		compare:   map[string][2]string{},
+		events:    map[string][]issueEvent{},
 	}
 	ghVerifier := &fakeGitHub{t: t, key: key}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -463,6 +468,19 @@ func newMockClampGitHub(t *testing.T, key *rsa.PublicKey) (*mockClampGitHub, *ht
 				return
 			}
 			w.Write([]byte(content))
+		case r.Method == http.MethodGet && strings.HasPrefix(sub, "compare/"):
+			cmp, ok := m.compare[repoName]
+			if !ok {
+				cmp = [2]string{"base-tip", "merge-base"}
+			}
+			json.NewEncoder(w).Encode(map[string]any{"base_commit": map[string]string{"sha": cmp[0]}, "merge_base_commit": map[string]string{"sha": cmp[1]}})
+		case r.Method == http.MethodGet && strings.HasPrefix(sub, "issues/") && strings.HasSuffix(sub, "/events"):
+			num := strings.TrimSuffix(strings.TrimPrefix(sub, "issues/"), "/events")
+			events := m.events[repoName+"#"+num]
+			if events == nil {
+				events = []issueEvent{}
+			}
+			json.NewEncoder(w).Encode(events)
 		case r.Method == http.MethodGet && strings.HasPrefix(sub, "issues/") && strings.HasSuffix(sub, "/comments"):
 			num := strings.TrimSuffix(strings.TrimPrefix(sub, "issues/"), "/comments")
 			json.NewEncoder(w).Encode(m.comments[repoName+"#"+num])
@@ -533,13 +551,14 @@ func newMockClampGitHub(t *testing.T, key *rsa.PublicKey) (*mockClampGitHub, *ht
 			m.seq++
 			sha := fmt.Sprintf("commit-%d", m.seq)
 			m.commits[sha] = req.Tree
-			parent := ""
+			parent, treeFrom := "", ""
 			if len(req.Parents) > 0 {
 				parent = req.Parents[0]
+				treeFrom = req.Parents[len(req.Parents)-1]
 			}
 			for k, v := range m.files {
-				if strings.HasPrefix(k, repoName+"@"+parent+":") {
-					p := strings.TrimPrefix(k, repoName+"@"+parent+":")
+				if strings.HasPrefix(k, repoName+"@"+treeFrom+":") {
+					p := strings.TrimPrefix(k, repoName+"@"+treeFrom+":")
 					m.files[repoName+"@"+sha+":"+p] = v
 				}
 			}
@@ -547,11 +566,12 @@ func newMockClampGitHub(t *testing.T, key *rsa.PublicKey) (*mockClampGitHub, *ht
 				m.files[repoName+"@"+sha+":"+p] = content
 			}
 			m.refUpdates = append(m.refUpdates, mockRefUpdate{
-				Repo:   repoName,
-				SHA:    sha,
-				Parent: parent,
-				Files:  m.trees[req.Tree],
-				Msg:    req.Message,
+				Repo:    repoName,
+				SHA:     sha,
+				Parent:  parent,
+				Parents: req.Parents,
+				Files:   m.trees[req.Tree],
+				Msg:     req.Message,
 			})
 			w.WriteHeader(http.StatusCreated)
 			json.NewEncoder(w).Encode(map[string]string{"sha": sha})
@@ -1263,6 +1283,9 @@ func makePullCommit(sha, login, typ, message string) pullCommit {
 	var c pullCommit
 	c.SHA = sha
 	c.Commit.Message = message
+	c.Commit.Committer = &struct {
+		Date time.Time `json:"date"`
+	}{Date: time.Now()}
 	c.Author = &struct {
 		Login string `json:"login"`
 		Type  string `json:"type"`
@@ -1527,8 +1550,7 @@ func TestClampDependabotFailsPassOnBranchDependabotLeftConflicting(t *testing.T)
 	fresh := makePR(70, dependabotLogin, repoName, repoName, "dependabot/fresh", "dep-70", "b")
 	stale := makePR(71, dependabotLogin, repoName, repoName, "dependabot/stale", "dep-71", "b")
 	edited := makePR(72, dependabotLogin, repoName, repoName, "dependabot/edited", "human-72", "b")
-	stale.UpdatedAt = time.Now().Add(-25 * time.Hour)
-	edited.UpdatedAt = stale.UpdatedAt
+	edited.UpdatedAt = time.Now().Add(-25 * time.Hour)
 	env.gh.prs[repoName] = []pullRequest{fresh, stale, edited}
 	conflicting := false
 	for _, n := range []int{70, 71, 72} {
@@ -1538,6 +1560,7 @@ func TestClampDependabotFailsPassOnBranchDependabotLeftConflicting(t *testing.T)
 	}
 	env.gh.prCommits[repoName+"#70"] = []pullCommit{makePullCommit("dep-70", dependabotLogin, "Bot", "build(deps): bump x")}
 	env.gh.prCommits[repoName+"#71"] = []pullCommit{makePullCommit("dep-71", dependabotLogin, "Bot", "build(deps): bump y")}
+	env.gh.prCommits[repoName+"#71"][0].Commit.Committer.Date = time.Now().Add(-25 * time.Hour)
 	env.gh.prCommits[repoName+"#72"] = []pullCommit{
 		makePullCommit("dep-72", dependabotLogin, "Bot", "build(deps): bump z"),
 		makePullCommit("human-72", "alice", "User", "edit"),

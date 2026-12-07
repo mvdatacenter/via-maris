@@ -14,6 +14,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -27,14 +28,19 @@ import (
 
 // What this counts and when it exits: docs/configuration.md, "The egress observer".
 
-const egressMaxNames = 256
+// Why these two numbers and what they cost: docs/configuration.md, "The egress observer".
+const (
+	egressMaxNames = 4096
+	egressIdle     = 8 * 24 * time.Hour
+)
 
 const allowAnyEgress = "reserved:io.cilium.policy.derived-from=allow-any-egress"
 
 type EgressConfig struct {
-	Listen   string      `json:"listen"`
-	Relay    string      `json:"relay"`
-	Policies []PolicyRef `json:"policies"`
+	Listen       string         `json:"listen"`
+	Relay        string         `json:"relay"`
+	Policies     []PolicyRef    `json:"policies"`
+	ServiceCIDRs []netip.Prefix `json:"serviceCIDRs"`
 }
 
 type PolicyRef struct {
@@ -201,8 +207,10 @@ func dnsMatcher(rules []dnsRule) (func(string) bool, error) {
 type unlistedCounter struct {
 	mu     sync.Mutex
 	counts map[egressKey]uint64
+	last   map[egressKey]time.Time
 	names  map[[2]string]int
 	lost   [len(lostSources)]uint64
+	now    func() time.Time
 }
 
 type egressKey struct{ namespace, kind, destination string }
@@ -210,7 +218,7 @@ type egressKey struct{ namespace, kind, destination string }
 var egressKinds = []string{"connection", "dns"}
 
 func newUnlistedCounter(namespaces []string) *unlistedCounter {
-	c := &unlistedCounter{counts: map[egressKey]uint64{}, names: map[[2]string]int{}}
+	c := &unlistedCounter{counts: map[egressKey]uint64{}, last: map[egressKey]time.Time{}, names: map[[2]string]int{}, now: time.Now}
 	for _, ns := range namespaces {
 		for _, kind := range egressKinds {
 			c.counts[egressKey{ns, kind, "other"}] = 0
@@ -223,16 +231,36 @@ func (c *unlistedCounter) add(ns, kind, dst string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	k := egressKey{ns, kind, dst}
+	now := c.now()
 	if _, ok := c.counts[k]; !ok {
 		if c.names[[2]string{ns, kind}] >= egressMaxNames {
-			c.counts[egressKey{ns, kind, "other"}]++
-			log.Printf("egress %s %s %s: past the %d-name cap, counted under other", ns, kind, dst, egressMaxNames)
-			return
+			idle, ok := c.idlest(ns, kind)
+			if !ok || now.Sub(c.last[idle]) <= egressIdle {
+				c.counts[egressKey{ns, kind, "other"}]++
+				log.Printf("egress %s %s %s: past the %d-name cap, counted under other", ns, kind, dst, egressMaxNames)
+				return
+			}
+			log.Printf("egress %s %s %s: idle since %s, its slot goes to %s", ns, kind, idle.destination, c.last[idle].Format(time.RFC3339), dst)
+			delete(c.counts, idle)
+			delete(c.last, idle)
+		} else {
+			c.names[[2]string{ns, kind}]++
 		}
-		c.names[[2]string{ns, kind}]++
 		log.Printf("egress %s %s %s: first unlisted event", ns, kind, dst)
 	}
 	c.counts[k]++
+	c.last[k] = now
+}
+
+func (c *unlistedCounter) idlest(ns, kind string) (egressKey, bool) {
+	var out egressKey
+	found := false
+	for k, t := range c.last {
+		if k.namespace == ns && k.kind == kind && (!found || t.Before(c.last[out])) {
+			out, found = k, true
+		}
+	}
+	return out, found
 }
 
 // docs/configuration.md, "The egress observer", says what each source means.
@@ -276,14 +304,28 @@ func (c *unlistedCounter) metrics(w http.ResponseWriter, r *http.Request) {
 }
 
 type policySet struct {
-	mu sync.RWMutex
-	by map[string]*egressPolicy
+	mu       sync.RWMutex
+	by       map[string]*egressPolicy
+	services []netip.Prefix
 }
 
 func (s *policySet) get(ns string) *egressPolicy {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.by[ns]
+}
+
+func (s *policySet) isService(ip string) bool {
+	a, err := netip.ParseAddr(ip)
+	if err != nil {
+		return false
+	}
+	for _, p := range s.services {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *policySet) set(ns string, p *egressPolicy) {
@@ -600,9 +642,13 @@ func observeFlow(buf []byte, set *policySet, c *unlistedCounter) error {
 				if l != allowAnyEgress {
 					continue
 				}
+				ip := f.sub(flowIP).str(ipDestination)
+				if set.isService(ip) {
+					return nil
+				}
 				dst := f.str(flowDestNames)
 				if dst == "" {
-					dst = f.sub(flowIP).str(ipDestination)
+					dst = ip
 				}
 				c.add(ns, "connection", dst)
 				return nil
@@ -613,8 +659,8 @@ func observeFlow(buf []byte, set *policySet, c *unlistedCounter) error {
 		if l7.uint(l7Type) != 1 || len(l7[l7DNS]) == 0 {
 			return nil
 		}
-		if q := l7.sub(l7DNS).str(dnsQuery); q != "" && !p.listed(q) {
-			c.add(ns, "dns", fqdn(q))
+		if q := fqdn(l7.sub(l7DNS).str(dnsQuery)); strings.Count(q, ".") > 1 && !p.listed(q) {
+			c.add(ns, "dns", q)
 		}
 	}
 	return nil
@@ -661,7 +707,7 @@ func followRelay(ctx context.Context, client *http.Client, relay string, namespa
 }
 
 func egressObserve(ctx context.Context, cfg *EgressConfig, kube *kubeClient, relayClient *http.Client, c *unlistedCounter) error {
-	set := &policySet{by: map[string]*egressPolicy{}}
+	set := &policySet{by: map[string]*egressPolicy{}, services: cfg.ServiceCIDRs}
 	rvs := map[string]string{}
 	var namespaces []string
 	for _, p := range cfg.Policies {
