@@ -424,6 +424,19 @@ func eligibleLockfiles(files []pullFile) []pullFile {
 	return locks
 }
 
+func manifestChangedForDir(changedManifests map[string]bool, dir string) bool {
+	if dir == "." {
+		return len(changedManifests) > 0
+	}
+	prefix := dir + "/"
+	for p := range changedManifests {
+		if strings.HasPrefix(p, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *clampRun) processPR(ctx context.Context, fullName string, pr pullRequest, files, lockfiles []pullFile) (bool, string, error) {
 	if handled, wrote, action, err := r.releaseConflictingPR(ctx, fullName, pr, files); err != nil || handled {
 		return wrote, action, err
@@ -472,15 +485,16 @@ func (r *clampRun) processPR(ctx context.Context, fullName string, pr pullReques
 			heldDetails []string
 			revertsBase bool
 		)
+		manifestChanged := manifestChangedForDir(changedManifests, dir)
 		switch path.Base(lf.Filename) {
 		case "yarn.lock":
 			newLock, changed, clamped, blocking, heldDetails, err = clampYarnLockDetailed(ctx, r.verdicts, string(pkgBytes), string(baseLock), string(headLock))
-			if err == nil && changed && len(blocking) == 0 && !changedManifests[pkgPath] {
+			if err == nil && changed && len(blocking) == 0 && !manifestChanged {
 				revertsBase = yarnLockSameLockedVersions(string(baseLock), newLock)
 			}
 		case "package-lock.json":
 			newLock, changed, clamped, blocking, heldDetails, err = clampPackageLockDetailed(ctx, r.verdicts, string(pkgBytes), string(baseLock), string(headLock))
-			if err == nil && changed && len(blocking) == 0 && !changedManifests[pkgPath] {
+			if err == nil && changed && len(blocking) == 0 && !manifestChanged {
 				revertsBase = packageLockSameLockedVersions(string(baseLock), newLock)
 			}
 		}
@@ -1549,6 +1563,7 @@ func clampYarnLockDetailed(ctx context.Context, vc *verdictClient, pkgJSONText, 
 	}
 
 	resolved := map[string]*yarnEntry{}
+	blockedSels := map[string]bool{}
 	var clamped []string
 	var resolveErr error
 
@@ -1557,7 +1572,7 @@ func clampYarnLockDetailed(ctx context.Context, vc *verdictClient, pkgJSONText, 
 		if resolveErr != nil {
 			return
 		}
-		if _, done := resolved[sel]; done {
+		if _, done := resolved[sel]; done || blockedSels[sel] {
 			return
 		}
 		pkg, rng, reg, ok := parseNPMSelector(sel)
@@ -1607,6 +1622,7 @@ func clampYarnLockDetailed(ctx context.Context, vc *verdictClient, pkgJSONText, 
 				chosen = pickYarnServed(doc, pkg, sel, []string{rng})
 			}
 			if chosen == nil {
+				blockedSels[sel] = true
 				var refVer, refReason string
 				if directSels[sel] {
 					if info, ok := heldSels[sel]; ok {

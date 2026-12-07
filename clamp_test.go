@@ -2543,4 +2543,58 @@ openid-client@^6.8.0:
 			t.Errorf("clamped tarballs = %v, want openid-client@6.8.9 and jose@6.2.15 served", after)
 		}
 	})
+
+	t.Run("workspace manifest change under lockfile dir still commits clamp matching base versions", func(t *testing.T) {
+		env := newClampTestEnv(t, 20)
+		fooBase := env.reg.add(t, "foo", "1.2.2", 60*day, nil)
+		fooHeld := env.reg.add(t, "foo", "1.2.3", 1*day, nil)
+
+		rootPkgJSON := `{"name":"monorepo","private":true,"workspaces":["packages/*"],"dependencies":{"foo":"^1.0.0"}}` + "\n"
+		baseLock, _ := marshalJSONNoEscape(map[string]any{
+			"name": "monorepo", "version": "1.0.0", "lockfileVersion": 3,
+			"packages": map[string]any{
+				"":                 map[string]any{"name": "monorepo", "version": "1.0.0", "workspaces": []string{"packages/*"}, "dependencies": map[string]string{"foo": "^1.0.0"}},
+				"packages/a":       map[string]any{"name": "a", "version": "1.0.0", "dependencies": map[string]string{"foo": "^1.2.0"}},
+				"node_modules/foo": map[string]any{"version": "1.2.2", "resolved": "https://registry.npmjs.org/foo/-/foo-1.2.2.tgz", "integrity": fooBase.integrity},
+			},
+		})
+		headLock, _ := marshalJSONNoEscape(map[string]any{
+			"name": "monorepo", "version": "1.0.0", "lockfileVersion": 3,
+			"packages": map[string]any{
+				"":                 map[string]any{"name": "monorepo", "version": "1.0.0", "workspaces": []string{"packages/*"}, "dependencies": map[string]string{"foo": "^1.0.0"}},
+				"packages/a":       map[string]any{"name": "a", "version": "1.0.0", "dependencies": map[string]string{"foo": "^1.2.2"}},
+				"node_modules/foo": map[string]any{"version": "1.2.3", "resolved": "https://registry.npmjs.org/foo/-/foo-1.2.3.tgz", "integrity": fooHeld.integrity},
+			},
+		})
+
+		env.gh.repos = []map[string]any{repo("mvdatacenter/app", false)}
+		env.gh.prs["mvdatacenter/app"] = []pullRequest{
+			makePR(98, dependabotLogin, "mvdatacenter/app", "mvdatacenter/app", "dependabot/npm_and_yarn/packages/a/foo-1.2.3", "head-98", "base-98"),
+		}
+		env.gh.prFiles["mvdatacenter/app#98"] = []pullFile{
+			{Filename: "packages/a/package.json", Status: "modified"},
+			{Filename: "package-lock.json", Status: "modified"},
+		}
+		env.gh.files["mvdatacenter/app@head-98:package.json"] = rootPkgJSON
+		env.gh.files["mvdatacenter/app@head-98:package-lock.json"] = headLock
+		env.gh.files["mvdatacenter/app@base-98:package-lock.json"] = baseLock
+
+		if err := env.run.run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if len(env.gh.refUpdates) != 1 || env.gh.refUpdates[0].Force {
+			t.Fatalf("refUpdates = %+v, want 1 non-force clamp commit (comments: %+v)", env.gh.refUpdates, env.gh.comments["mvdatacenter/app#98"])
+		}
+		if c := env.gh.comments["mvdatacenter/app#98"]; len(c) != 0 {
+			t.Fatalf("comments = %+v, want none when workspace package.json changed", c)
+		}
+		var clamped map[string]any
+		if err := json.Unmarshal([]byte(env.gh.refUpdates[0].Files["package-lock.json"]), &clamped); err != nil {
+			t.Fatal(err)
+		}
+		fooMeta := clamped["packages"].(map[string]any)["node_modules/foo"].(map[string]any)
+		if fooMeta["version"] != "1.2.2" {
+			t.Errorf("clamped foo = %+v, want 1.2.2", fooMeta)
+		}
+	})
 }
