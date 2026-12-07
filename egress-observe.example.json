@@ -4,5 +4,6 @@
   "policies": [
     {"namespace": "arc-runners", "name": "arc-runners-egress"},
     {"namespace": "workspace", "name": "workspace-egress"}
-  ]
+  ],
+  "serviceCIDRs": ["10.96.0.0/12"]
 }

@@ -257,7 +257,10 @@ type pullRequest struct {
 type pullCommit struct {
 	SHA    string `json:"sha"`
 	Commit struct {
-		Message string `json:"message"`
+		Message   string `json:"message"`
+		Committer *struct {
+			Date time.Time `json:"date"`
+		} `json:"committer"`
 	} `json:"commit"`
 	Author *struct {
 		Login string `json:"login"`
@@ -453,20 +456,42 @@ func (a *githubApp) updateIssueComment(ctx context.Context, fullName string, com
 }
 
 func (a *githubApp) commitFiles(ctx context.Context, fullName, headRef, headSHA, message string, files map[string]string) (string, error) {
-	resp, err := a.do(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/git/commits/%s", a.api, fullName, headSHA), "token "+a.token, nil)
+	sha, err := a.createCommit(ctx, fullName, headSHA, []string{headSHA}, message, files)
 	if err != nil {
 		return "", err
 	}
-	var headCommit struct {
+	if err := a.updateRef(ctx, fullName, headRef, sha, false); err != nil {
+		return "", err
+	}
+	return sha, nil
+}
+
+func (a *githubApp) mergeFiles(ctx context.Context, fullName, headRef, headSHA, baseSHA, message string, files map[string]string) (string, error) {
+	sha, err := a.createCommit(ctx, fullName, baseSHA, []string{headSHA, baseSHA}, message, files)
+	if err != nil {
+		return "", err
+	}
+	if err := a.updateRef(ctx, fullName, headRef, sha, false); err != nil {
+		return "", err
+	}
+	return sha, nil
+}
+
+func (a *githubApp) createCommit(ctx context.Context, fullName, treeOf string, parents []string, message string, files map[string]string) (string, error) {
+	resp, err := a.do(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/git/commits/%s", a.api, fullName, treeOf), "token "+a.token, nil)
+	if err != nil {
+		return "", err
+	}
+	var baseCommit struct {
 		Tree struct {
 			SHA string `json:"sha"`
 		} `json:"tree"`
 	}
-	if err := readGitHubJSON(resp, http.StatusOK, fmt.Sprintf("%s: reading head commit %s", fullName, headSHA), &headCommit); err != nil {
+	if err := readGitHubJSON(resp, http.StatusOK, fmt.Sprintf("%s: reading commit %s", fullName, treeOf), &baseCommit); err != nil {
 		return "", err
 	}
-	if headCommit.Tree.SHA == "" {
-		return "", fmt.Errorf("%s: reading head commit %s: no tree sha", fullName, headSHA)
+	if baseCommit.Tree.SHA == "" {
+		return "", fmt.Errorf("%s: reading commit %s: no tree sha", fullName, treeOf)
 	}
 
 	paths := make([]string, 0, len(files))
@@ -503,28 +528,32 @@ func (a *githubApp) commitFiles(ctx context.Context, fullName, headRef, headSHA,
 		entries = append(entries, treeEntry{Path: p, Mode: "100644", Type: "blob", SHA: blob.SHA})
 	}
 
-	treePayload, err := json.Marshal(map[string]any{"base_tree": headCommit.Tree.SHA, "tree": entries})
-	if err != nil {
-		return "", err
-	}
-	tresp, err := a.do(ctx, http.MethodPost, fmt.Sprintf("%s/repos/%s/git/trees", a.api, fullName), "token "+a.token, treePayload)
-	if err != nil {
-		return "", err
-	}
-	var newTree struct {
-		SHA string `json:"sha"`
-	}
-	if err := readGitHubJSON(tresp, http.StatusCreated, fullName+": creating tree", &newTree); err != nil {
-		return "", err
-	}
-	if newTree.SHA == "" {
-		return "", fmt.Errorf("%s: creating tree: no sha", fullName)
+	treeSHA := baseCommit.Tree.SHA
+	if len(entries) > 0 {
+		treePayload, err := json.Marshal(map[string]any{"base_tree": baseCommit.Tree.SHA, "tree": entries})
+		if err != nil {
+			return "", err
+		}
+		tresp, err := a.do(ctx, http.MethodPost, fmt.Sprintf("%s/repos/%s/git/trees", a.api, fullName), "token "+a.token, treePayload)
+		if err != nil {
+			return "", err
+		}
+		var newTree struct {
+			SHA string `json:"sha"`
+		}
+		if err := readGitHubJSON(tresp, http.StatusCreated, fullName+": creating tree", &newTree); err != nil {
+			return "", err
+		}
+		if newTree.SHA == "" {
+			return "", fmt.Errorf("%s: creating tree: no sha", fullName)
+		}
+		treeSHA = newTree.SHA
 	}
 
 	commitPayload, err := json.Marshal(map[string]any{
 		"message": message,
-		"tree":    newTree.SHA,
-		"parents": []string{headSHA},
+		"tree":    treeSHA,
+		"parents": parents,
 	})
 	if err != nil {
 		return "", err
@@ -542,11 +571,58 @@ func (a *githubApp) commitFiles(ctx context.Context, fullName, headRef, headSHA,
 	if newCommit.SHA == "" {
 		return "", fmt.Errorf("%s: creating commit: no sha", fullName)
 	}
-
-	if err := a.updateRef(ctx, fullName, headRef, newCommit.SHA, false); err != nil {
-		return "", err
-	}
 	return newCommit.SHA, nil
+}
+
+func (a *githubApp) compareToBase(ctx context.Context, fullName, baseRef, head string) (baseTip, mergeBase string, err error) {
+	u := fmt.Sprintf("%s/repos/%s/compare/%s...%s?per_page=1", a.api, fullName, escapeGitHubPath(baseRef), neturl.PathEscape(head))
+	resp, err := a.do(ctx, http.MethodGet, u, "token "+a.token, nil)
+	if err != nil {
+		return "", "", err
+	}
+	var cmp struct {
+		BaseCommit struct {
+			SHA string `json:"sha"`
+		} `json:"base_commit"`
+		MergeBaseCommit struct {
+			SHA string `json:"sha"`
+		} `json:"merge_base_commit"`
+	}
+	if err := readGitHubJSON(resp, http.StatusOK, fmt.Sprintf("%s: comparing %s with %s", fullName, baseRef, head), &cmp); err != nil {
+		return "", "", err
+	}
+	if cmp.BaseCommit.SHA == "" || cmp.MergeBaseCommit.SHA == "" {
+		return "", "", fmt.Errorf("%s: comparing %s with %s: no base or merge base sha", fullName, baseRef, head)
+	}
+	return cmp.BaseCommit.SHA, cmp.MergeBaseCommit.SHA, nil
+}
+
+type issueEvent struct {
+	Event     string    `json:"event"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+func (a *githubApp) lastForcePush(ctx context.Context, fullName string, number int) (time.Time, error) {
+	var last time.Time
+	for page := 1; ; page++ {
+		u := fmt.Sprintf("%s/repos/%s/issues/%d/events?per_page=100&page=%d", a.api, fullName, number, page)
+		resp, err := a.do(ctx, http.MethodGet, u, "token "+a.token, nil)
+		if err != nil {
+			return time.Time{}, err
+		}
+		var batch []issueEvent
+		if err := readGitHubJSON(resp, http.StatusOK, fmt.Sprintf("%s#%d: listing events", fullName, number), &batch); err != nil {
+			return time.Time{}, err
+		}
+		for _, e := range batch {
+			if e.Event == "head_ref_force_pushed" && e.CreatedAt.After(last) {
+				last = e.CreatedAt
+			}
+		}
+		if len(batch) < 100 {
+			return last, nil
+		}
+	}
 }
 
 func (a *githubApp) updateRef(ctx context.Context, fullName, ref, sha string, force bool) error {

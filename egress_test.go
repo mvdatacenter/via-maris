@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -338,11 +339,19 @@ func TestLoadEgressConfig(t *testing.T) {
 	if _, err := loadEgressConfig(write(good)); err != nil {
 		t.Fatal(err)
 	}
+	if ex, err := loadEgressConfig("egress-observe.example.json"); err != nil || len(ex.ServiceCIDRs) == 0 {
+		t.Fatalf("the example does not carry every field: %v, %v", ex, err)
+	}
+	c, err := loadEgressConfig(write(strings.Replace(good, `"listen"`, `"serviceCIDRs": ["10.96.0.0/12", "fd00:10:96::/112"], "listen"`, 1)))
+	if err != nil || fmt.Sprint(c.ServiceCIDRs) != "[10.96.0.0/12 fd00:10:96::/112]" {
+		t.Fatalf("serviceCIDRs read as %v, %v", c, err)
+	}
 	for name, s := range map[string]string{
 		"unknown field":  `{"listen": ":1", "relay": "r:80", "policies": [{"namespace": "a", "name": "b"}], "cap": 1}`,
 		"no relay":       `{"listen": ":1", "policies": [{"namespace": "a", "name": "b"}]}`,
 		"no policies":    `{"listen": ":1", "relay": "r:80"}`,
 		"no name":        `{"listen": ":1", "relay": "r:80", "policies": [{"namespace": "a"}]}`,
+		"bad CIDR":       `{"listen": ":1", "relay": "r:80", "policies": [{"namespace": "a", "name": "b"}], "serviceCIDRs": ["10.96.0.0"]}`,
 		"same namespace": `{"listen": ":1", "relay": "r:80", "policies": [{"namespace": "a", "name": "b"}, {"namespace": "a", "name": "c"}]}`,
 	} {
 		if _, err := loadEgressConfig(write(s)); err == nil {
@@ -503,9 +512,10 @@ func TestEgressObserveCountsUntilTheRelayStreamEnds(t *testing.T) {
 		dnsRequest("pypi.org.").response(),
 		dnsRequest("github.com.").response(),
 		policyVerdict("pypi.org", "151.101.0.223", []string{allowAnyEgress}).response(),
+		policyVerdict("prometheus.prometheus.svc.cluster.local", "10.105.51.215", []string{allowAnyEgress}).response(),
 		lostEvents(3, 2),
 	})
-	cfg := &EgressConfig{Listen: ":0", Relay: relay}
+	cfg := &EgressConfig{Listen: ":0", Relay: relay, ServiceCIDRs: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}}
 	cfg.Policies = append(cfg.Policies, PolicyRef{"workspace", "workspace-egress"})
 	c := newUnlistedCounter([]string{"workspace"})
 
@@ -527,8 +537,8 @@ func TestEgressObserveCountsUntilTheRelayStreamEnds(t *testing.T) {
 			t.Errorf("metrics lack %s:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "github.com") {
-		t.Error("a listed name was counted")
+	if strings.Contains(out, "github.com") || strings.Contains(out, "prometheus") {
+		t.Error("a listed name, or a connection to a ClusterIP, was counted")
 	}
 }
 
@@ -550,5 +560,73 @@ func TestEgressObserveEndsWhenAPolicyCannotBeRead(t *testing.T) {
 	err := egressObserve(context.Background(), cfg, kube, h2cClient(), newUnlistedCounter([]string{"arc-runners"}))
 	if err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("observer ended with %v, want the API server's refusal", err)
+	}
+}
+
+func TestObserveFlowSkipsWhatFailsWithoutThePolicy(t *testing.T) {
+	set := &policySet{
+		by:       map[string]*egressPolicy{"workspace": compiled(t, strings.Replace(policyJSON("1"), `{"matchName": "github.com"}`, `{"matchName": "github.com"}, {"matchPattern": "**.lan"}`, 1))},
+		services: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")},
+	}
+	c := newUnlistedCounter([]string{"workspace"})
+	anyEgress := []string{allowAnyEgress}
+	for _, tf := range []testFlow{
+		policyVerdict("nas.lan", "192.168.1.5", anyEgress),
+		dnsRequest("pypi.org."),
+		policyVerdict("prometheus.prometheus.svc.cluster.local", "10.105.51.215", anyEgress),
+		dnsRequest("workspace."),
+		dnsRequest("redis."),
+		dnsRequest("macbook-pro-6"),
+		dnsRequest("."),
+	} {
+		if err := observeFlow(tf.response(), set, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := metricsText(c)
+	for _, want := range []string{
+		`{policy_namespace="workspace",kind="connection",destination="nas.lan"} 1`,
+		`{policy_namespace="workspace",kind="dns",destination="pypi.org."} 1`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("metrics lack %s:\n%s", want, out)
+		}
+	}
+	if n := strings.Count(out, "via_maris_egress_unlisted_total{"); n != 4 {
+		t.Errorf("%d unlisted series, want 2 and the two under other:\n%s", n, out)
+	}
+}
+
+func TestCounterGivesANameIdleThroughTheWindowItsSlot(t *testing.T) {
+	now := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
+	c := newUnlistedCounter([]string{"arc-runners"})
+	c.now = func() time.Time { return now }
+	for i := 0; i < egressMaxNames; i++ {
+		c.add("arc-runners", "dns", fmt.Sprintf("n%d.example.", i))
+		now = now.Add(time.Second)
+	}
+	now = now.Add(egressIdle - time.Duration(egressMaxNames)*time.Second)
+	c.add("arc-runners", "dns", "n1.example.")
+	c.add("arc-runners", "dns", "early.example.")
+	if !strings.Contains(metricsText(c), `destination="n0.example."} 1`) || strings.Contains(metricsText(c), "early.example.") {
+		t.Fatal("a name was dropped before it sat idle through the window")
+	}
+	now = now.Add(time.Second)
+	c.add("arc-runners", "dns", "late.example.")
+	out := metricsText(c)
+	for _, want := range []string{
+		`{policy_namespace="arc-runners",kind="dns",destination="late.example."} 1`,
+		`{policy_namespace="arc-runners",kind="dns",destination="n1.example."} 2`,
+		`{policy_namespace="arc-runners",kind="dns",destination="other"} 1`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("metrics lack %s", want)
+		}
+	}
+	if strings.Contains(out, `"n0.example."`) {
+		t.Error("the name idle longest kept its slot")
+	}
+	if n := strings.Count(out, `namespace="arc-runners",kind="dns"`); n != egressMaxNames+1 {
+		t.Errorf("%d dns series, want %d names and other", n, egressMaxNames+1)
 	}
 }
