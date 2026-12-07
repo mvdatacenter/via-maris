@@ -200,11 +200,30 @@ func TestMergeRefusesLockfileMissingAnEntryHeadNeeds(t *testing.T) {
 	target := withShared("", `
         "openid-client": "^6.8.8"`, false)
 	_, err := mergeDependencyFile("package-lock.json", ancestor, head, target)
-	if !errors.Is(err, errMergeUnresolved) || !strings.Contains(err.Error(), "tslib (needed by node_modules/openid-client)") {
+	if !errors.Is(err, errMergeUnresolved) || !strings.Contains(err.Error(), "node_modules/openid-client needs tslib ^2.6.0, which has no entry") {
 		t.Fatalf("err = %v, want unresolved naming tslib, which the base removed and the head newly needs", err)
 	}
-	if unresolvedLockDependency(head) != "" {
-		t.Fatalf("head's own lockfile reads as unresolved")
+	if p := lockDependencyProblems(head); len(p) != 0 {
+		t.Fatalf("head's own lockfile has problems %v", p)
+	}
+
+	majorBumped := strings.Replace(ancestor, `"version": "2.6.0"`, `"version": "3.0.0"`, 1)
+	majorBumped = strings.Replace(majorBumped, `"tslib": "^2.6.0"`, `"tslib": "^3.0.0"`, 1)
+	_, err = mergeDependencyFile("package-lock.json", ancestor, head, majorBumped)
+	if !errors.Is(err, errMergeUnresolved) || !strings.Contains(err.Error(), "node_modules/openid-client needs tslib ^2.6.0, but node_modules/tslib is 3.0.0") {
+		t.Fatalf("err = %v, want unresolved when the base moved the hoisted entry the head newly needs out of its range", err)
+	}
+
+	noPeers := func(lock string) string {
+		return strings.Replace(lock, `"version": "6.8.8"`, `"version": "6.8.8",
+      "peerDependencies": {
+        "react": "^18.0.0"
+      }`, 1)
+	}
+	minorBumped := strings.Replace(ancestor, `"version": "2.6.0"`, `"version": "2.7.0"`, 1)
+	out, err := mergeDependencyFile("package-lock.json", noPeers(ancestor), noPeers(head), noPeers(minorBumped))
+	if err != nil || !strings.Contains(out, `"version": "2.7.0"`) {
+		t.Fatalf("merge = %v, want a merge despite a peer both sides already leave out", err)
 	}
 }
 

@@ -106,8 +106,15 @@ func mergeDependencyFile(name, ancestor, head, target string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if dep := unresolvedLockDependency(merged); dep != "" {
-			return "", fmt.Errorf("%w: the merged lockfile has no entry for %s", errMergeUnresolved, dep)
+		broken := lockDependencyProblems(merged)
+		for problem := range lockDependencyProblems(head) {
+			delete(broken, problem)
+		}
+		for problem := range lockDependencyProblems(target) {
+			delete(broken, problem)
+		}
+		if len(broken) > 0 {
+			return "", fmt.Errorf("%w: in the merged lockfile %s", errMergeUnresolved, sortedMapKeys(broken)[0])
 		}
 		return merged, nil
 	case "yarn.lock":
@@ -336,7 +343,7 @@ func merge3JSON(ancestor, head, target any, at string) (any, error) {
 			keys[k] = true
 		}
 	}
-	for k := range keys {
+	for _, k := range sortedMapKeys(keys) {
 		v, err := merge3JSON(get(a, k), get(h, k), get(t, k), at+"/"+k)
 		if err != nil {
 			return nil, err
@@ -529,57 +536,70 @@ func mergeYarnLockFile(ancestor, head, target string) (string, error) {
 	return yarnLockText(t.header, merged), nil
 }
 
-// npm leaves optional dependencies and optional peers out of a lockfile when they do not install,
-// so only required ones must resolve.
-func unresolvedLockDependency(text string) string {
+// Only problems neither side's own copy has count against the merge: a repository whose lockfiles
+// npm writes without peers (legacy-peer-deps), or with specs that are not version ranges, already
+// carries those on both sides.
+func lockDependencyProblems(text string) map[string]bool {
+	problems := map[string]bool{}
 	v, err := decodeOrderedJSON(text)
 	if err != nil {
-		return ""
+		problems["cannot be read: "+err.Error()] = true
+		return problems
 	}
 	root, _ := v.(*jsonObject)
-	if root == nil {
-		return ""
-	}
-	pkgObj, _ := root.vals["packages"].(*jsonObject)
+	pkgObj, _ := root.get("packages").(*jsonObject)
 	if pkgObj == nil {
-		return ""
+		problems["has no packages map"] = true
+		return problems
 	}
 	pkgs := map[string]any{}
 	for _, k := range pkgObj.keys {
 		pkgs[k] = pkgObj.vals[k]
 	}
-	names := func(entry *jsonObject, field string) []string {
-		deps, _ := entry.vals[field].(*jsonObject)
+	ranges := func(entry *jsonObject, field string) *jsonObject {
+		deps, _ := entry.get(field).(*jsonObject)
 		if deps == nil {
-			return nil
+			return &jsonObject{vals: map[string]any{}}
 		}
-		return deps.keys
+		return deps
 	}
 	for _, path := range pkgObj.keys {
 		entry, _ := pkgObj.vals[path].(*jsonObject)
 		if entry == nil || entry.vals["link"] == true {
 			continue
 		}
-		need := names(entry, "dependencies")
+		need := map[string]string{}
+		fields := []string{"dependencies", "peerDependencies"}
 		if !strings.Contains(path, "node_modules/") {
-			need = append(need, names(entry, "devDependencies")...)
+			fields = append(fields, "devDependencies")
 		}
-		meta, _ := entry.vals["peerDependenciesMeta"].(*jsonObject)
-		for _, peer := range names(entry, "peerDependencies") {
-			if m, _ := meta.get(peer).(*jsonObject); m == nil || m.vals["optional"] != true {
-				need = append(need, peer)
+		meta := ranges(entry, "peerDependenciesMeta")
+		for _, field := range fields {
+			deps := ranges(entry, field)
+			for _, dep := range deps.keys {
+				if m, _ := meta.get(dep).(*jsonObject); field == "peerDependencies" && m.get("optional") == true {
+					continue
+				}
+				need[dep], _ = deps.vals[dep].(string)
 			}
 		}
-		for _, dep := range need {
-			if resolveNodeModulePath(pkgs, path, dep) == "" {
-				if path == "" {
-					return dep
-				}
-				return dep + " (needed by " + path + ")"
+		from := path
+		if from == "" {
+			from = "the root"
+		}
+		for _, dep := range sortedMapKeys(need) {
+			at := resolveNodeModulePath(pkgs, path, dep)
+			if at == "" {
+				problems[fmt.Sprintf("%s needs %s %s, which has no entry", from, dep, need[dep])] = true
+				continue
+			}
+			found, _ := pkgs[at].(*jsonObject)
+			if version, _ := found.get("version").(string); version != "" && !satisfiesNPMRange(version, need[dep]) {
+				problems[fmt.Sprintf("%s needs %s %s, but %s is %s", from, dep, need[dep], at, version)] = true
 			}
 		}
 	}
-	return ""
+	return problems
 }
 
 // yarnLockText writes entries under the header exactly as it was read, blank lines included:
