@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -350,7 +351,7 @@ func (r *clampRun) run(ctx context.Context) error {
 				continue
 			}
 			stats.scanned++
-			didWrite, action, err := r.processPR(ctx, repo.FullName, pr, lockfiles)
+			didWrite, action, err := r.processPR(ctx, repo.FullName, pr, files, lockfiles)
 			if err != nil {
 				return err
 			}
@@ -420,9 +421,15 @@ func eligibleLockfiles(files []pullFile) []pullFile {
 	return locks
 }
 
-func (r *clampRun) processPR(ctx context.Context, fullName string, pr pullRequest, lockfiles []pullFile) (bool, string, error) {
+func (r *clampRun) processPR(ctx context.Context, fullName string, pr pullRequest, files, lockfiles []pullFile) (bool, string, error) {
 	if handled, wrote, action, err := r.releaseConflictingPR(ctx, fullName, pr); err != nil || handled {
 		return wrote, action, err
+	}
+	changedManifests := map[string]bool{}
+	for _, f := range files {
+		if path.Base(f.Filename) == "package.json" {
+			changedManifests[f.Filename] = true
+		}
 	}
 	updates := map[string]string{}
 	var allClamped, allBlocking []string
@@ -455,16 +462,24 @@ func (r *clampRun) processPR(ctx context.Context, fullName string, pr pullReques
 		}
 
 		var (
-			newLock  string
-			changed  bool
-			clamped  []string
-			blocking []string
+			newLock     string
+			changed     bool
+			clamped     []string
+			blocking    []string
+			heldDetails []string
+			revertsBase bool
 		)
 		switch path.Base(lf.Filename) {
 		case "yarn.lock":
-			newLock, changed, clamped, blocking, err = clampYarnLock(ctx, r.verdicts, string(pkgBytes), string(baseLock), string(headLock))
+			newLock, changed, clamped, blocking, heldDetails, err = clampYarnLockDetailed(ctx, r.verdicts, string(pkgBytes), string(baseLock), string(headLock))
+			if err == nil && changed && len(blocking) == 0 && !changedManifests[pkgPath] {
+				revertsBase = yarnLockSameLockedVersions(string(baseLock), newLock)
+			}
 		case "package-lock.json":
-			newLock, changed, clamped, blocking, err = clampPackageLock(ctx, r.verdicts, string(pkgBytes), string(baseLock), string(headLock))
+			newLock, changed, clamped, blocking, heldDetails, err = clampPackageLockDetailed(ctx, r.verdicts, string(pkgBytes), string(baseLock), string(headLock))
+			if err == nil && changed && len(blocking) == 0 && !changedManifests[pkgPath] {
+				revertsBase = packageLockSameLockedVersions(string(baseLock), newLock)
+			}
 		}
 		if err != nil {
 			if errors.Is(err, errUnsupportedLockfile) {
@@ -472,6 +487,16 @@ func (r *clampRun) processPR(ctx context.Context, fullName string, pr pullReques
 				return false, "skipped", nil
 			}
 			return false, "", fmt.Errorf("%s#%d (%s): %w", fullName, pr.Number, lf.Filename, err)
+		}
+		if revertsBase {
+			if len(heldDetails) > 0 {
+				for _, hd := range heldDetails {
+					allBlocking = append(allBlocking, fmt.Sprintf("%s: clamping would revert lockfile to base (%s)", lf.Filename, hd))
+				}
+			} else {
+				allBlocking = append(allBlocking, fmt.Sprintf("%s: clamping would revert lockfile to base", lf.Filename))
+			}
+			continue
 		}
 		for _, b := range blocking {
 			allBlocking = append(allBlocking, fmt.Sprintf("%s: %s", lf.Filename, b))
@@ -1288,20 +1313,88 @@ func serializeYarnLock(header []string, entries []*yarnEntry) string {
 	return strings.Join(out, "\n")
 }
 
+func yarnLockSameLockedVersions(baseText, newText string) bool {
+	if strings.TrimSpace(baseText) == "" {
+		return false
+	}
+	_, baseEntries, err := parseYarnLock(baseText)
+	if err != nil {
+		return false
+	}
+	_, newEntries, err := parseYarnLock(newText)
+	if err != nil {
+		return false
+	}
+	baseVers := map[string]string{}
+	for _, e := range baseEntries {
+		for _, s := range e.selectors {
+			baseVers[s] = e.version
+		}
+	}
+	newVers := map[string]string{}
+	for _, e := range newEntries {
+		for _, s := range e.selectors {
+			newVers[s] = e.version
+		}
+	}
+	return maps.Equal(baseVers, newVers)
+}
+
+func packageLockSameLockedVersions(baseText, newText string) bool {
+	if strings.TrimSpace(baseText) == "" {
+		return false
+	}
+	lockedVersions := func(text string) (map[string]string, bool) {
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(text), &doc); err != nil {
+			return nil, false
+		}
+		pkgs, ok := doc["packages"].(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		out := map[string]string{}
+		for p, raw := range pkgs {
+			if p == "" {
+				continue
+			}
+			m, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if v, _ := m["version"].(string); v != "" {
+				out[p] = v
+			}
+		}
+		return out, true
+	}
+	baseVers, ok1 := lockedVersions(baseText)
+	newVers, ok2 := lockedVersions(newText)
+	if !ok1 || !ok2 {
+		return false
+	}
+	return maps.Equal(baseVers, newVers)
+}
+
 func clampYarnLock(ctx context.Context, vc *verdictClient, pkgJSONText, baseLockText, headLockText string) (string, bool, []string, []string, error) {
+	newText, changed, clamped, blocking, _, err := clampYarnLockDetailed(ctx, vc, pkgJSONText, baseLockText, headLockText)
+	return newText, changed, clamped, blocking, err
+}
+
+func clampYarnLockDetailed(ctx context.Context, vc *verdictClient, pkgJSONText, baseLockText, headLockText string) (string, bool, []string, []string, []string, error) {
 	manifest, err := parsePackageManifest(pkgJSONText)
 	if err != nil {
-		return "", false, nil, nil, err
+		return "", false, nil, nil, nil, err
 	}
 	header, headEntries, err := parseYarnLock(headLockText)
 	if err != nil {
-		return "", false, nil, nil, err
+		return "", false, nil, nil, nil, err
 	}
 	var baseEntries []*yarnEntry
 	if strings.TrimSpace(baseLockText) != "" {
 		_, baseEntries, err = parseYarnLock(baseLockText)
 		if err != nil {
-			return "", false, nil, nil, err
+			return "", false, nil, nil, nil, err
 		}
 	}
 
@@ -1336,7 +1429,7 @@ func clampYarnLock(ctx context.Context, vc *verdictClient, pkgJSONText, baseLock
 		}
 	}
 	if err := vc.prefetchStatus(ctx, prefetchPkgs); err != nil {
-		return "", false, nil, nil, err
+		return "", false, nil, nil, nil, err
 	}
 	heldSels := map[string]refusalInfo{}
 	for _, s := range sortedHeadSels {
@@ -1347,7 +1440,7 @@ func clampYarnLock(ctx context.Context, vc *verdictClient, pkgJSONText, baseLock
 		he := headBySel[s]
 		vers, err := vc.status(ctx, pkg)
 		if err != nil {
-			return "", false, nil, nil, err
+			return "", false, nil, nil, nil, err
 		}
 		vd, exists := vers[he.version]
 		if !exists {
@@ -1359,7 +1452,13 @@ func clampYarnLock(ctx context.Context, vc *verdictClient, pkgJSONText, baseLock
 		}
 	}
 	if len(heldSels) == 0 {
-		return "", false, nil, nil, nil
+		return "", false, nil, nil, nil, nil
+	}
+	var heldDetails []string
+	for _, s := range sortedMapKeys(heldSels) {
+		pkg, _, _, _ := parseNPMSelector(s)
+		info := heldSels[s]
+		heldDetails = append(heldDetails, fmt.Sprintf("%s@%s (%s): %s", pkg, info.version, s, info.reason))
 	}
 
 	directSels := manifest.directSelectors()
@@ -1536,17 +1635,17 @@ func clampYarnLock(ctx context.Context, vc *verdictClient, pkgJSONText, baseLock
 		resolveSel(root)
 	}
 	if resolveErr != nil {
-		return "", false, nil, nil, resolveErr
+		return "", false, nil, nil, nil, resolveErr
 	}
 	if len(blocking) > 0 {
-		return "", false, nil, blocking, nil
+		return "", false, nil, blocking, heldDetails, nil
 	}
 	entries := make([]*yarnEntry, 0, len(resolved))
 	for _, e := range resolved {
 		entries = append(entries, e)
 	}
 	newText := serializeYarnLock(header, entries)
-	return newText, newText != headLockText, clamped, nil, nil
+	return newText, newText != headLockText, clamped, nil, heldDetails, nil
 }
 
 func pkgNameForLockPath(pkgPath string, meta map[string]any) (aliasName, realName string) {
@@ -1633,28 +1732,33 @@ func marshalJSONNoEscape(v any) (string, error) {
 }
 
 func clampPackageLock(ctx context.Context, vc *verdictClient, pkgJSONText, baseLockText, headLockText string) (string, bool, []string, []string, error) {
+	out, changed, clamped, blocking, _, err := clampPackageLockDetailed(ctx, vc, pkgJSONText, baseLockText, headLockText)
+	return out, changed, clamped, blocking, err
+}
+
+func clampPackageLockDetailed(ctx context.Context, vc *verdictClient, pkgJSONText, baseLockText, headLockText string) (string, bool, []string, []string, []string, error) {
 	manifest, err := parsePackageManifest(pkgJSONText)
 	if err != nil {
-		return "", false, nil, nil, err
+		return "", false, nil, nil, nil, err
 	}
 	var head map[string]any
 	if err := json.Unmarshal([]byte(headLockText), &head); err != nil {
-		return "", false, nil, nil, fmt.Errorf("parsing package-lock.json: %w", err)
+		return "", false, nil, nil, nil, fmt.Errorf("parsing package-lock.json: %w", err)
 	}
 	lfv, _ := head["lockfileVersion"].(float64)
 	if lfv != 2 && lfv != 3 {
-		return "", false, nil, nil, fmt.Errorf("%w: package-lock.json lockfileVersion %v", errUnsupportedLockfile, head["lockfileVersion"])
+		return "", false, nil, nil, nil, fmt.Errorf("%w: package-lock.json lockfileVersion %v", errUnsupportedLockfile, head["lockfileVersion"])
 	}
 	headPkgs, ok := head["packages"].(map[string]any)
 	if !ok {
-		return "", false, nil, nil, fmt.Errorf("%w: package-lock.json missing packages map", errUnsupportedLockfile)
+		return "", false, nil, nil, nil, fmt.Errorf("%w: package-lock.json missing packages map", errUnsupportedLockfile)
 	}
 
 	basePkgs := map[string]any{}
 	if strings.TrimSpace(baseLockText) != "" {
 		var base map[string]any
 		if err := json.Unmarshal([]byte(baseLockText), &base); err != nil {
-			return "", false, nil, nil, fmt.Errorf("parsing base package-lock.json: %w", err)
+			return "", false, nil, nil, nil, fmt.Errorf("parsing base package-lock.json: %w", err)
 		}
 		if bp, ok := base["packages"].(map[string]any); ok {
 			basePkgs = bp
@@ -1720,7 +1824,7 @@ func clampPackageLock(ctx context.Context, vc *verdictClient, pkgJSONText, baseL
 		}
 	}
 	if err := vc.prefetchStatus(ctx, prefetchPkgs); err != nil {
-		return "", false, nil, nil, err
+		return "", false, nil, nil, nil, err
 	}
 
 	var held []heldLockEntry
@@ -1743,7 +1847,7 @@ func clampPackageLock(ctx context.Context, vc *verdictClient, pkgJSONText, baseL
 		}
 		vers, err := vc.status(ctx, realName)
 		if err != nil {
-			return "", false, nil, nil, err
+			return "", false, nil, nil, nil, err
 		}
 		vd, exists := vers[ver]
 		if !exists {
@@ -1755,7 +1859,11 @@ func clampPackageLock(ctx context.Context, vc *verdictClient, pkgJSONText, baseL
 		}
 	}
 	if len(held) == 0 {
-		return "", false, nil, nil, nil
+		return "", false, nil, nil, nil, nil
+	}
+	var heldDetails []string
+	for _, h := range held {
+		heldDetails = append(heldDetails, fmt.Sprintf("%s@%s: %s", h.realName, h.version, h.reason))
 	}
 
 	var blocking []string
@@ -1929,7 +2037,7 @@ func clampPackageLock(ctx context.Context, vc *verdictClient, pkgJSONText, baseL
 		}
 		doc, err := vc.get(ctx, h.realName)
 		if err != nil {
-			return "", false, nil, nil, err
+			return "", false, nil, nil, nil, err
 		}
 		chosen, baseMeta, vd, found := pickServed(doc, h.path, h.realName, ranges)
 		if !found {
@@ -1946,12 +2054,12 @@ func clampPackageLock(ctx context.Context, vc *verdictClient, pkgJSONText, baseL
 		applyVersion(h.realName, chosen, baseMeta, vd, meta)
 		clamped = append(clamped, fmt.Sprintf("%s (%s): %s -> %s", h.realName, strings.Join(ranges, ", "), h.version, chosen))
 		if err := ensureDeps(h.path); err != nil {
-			return "", false, nil, nil, err
+			return "", false, nil, nil, nil, err
 		}
 	}
 
 	if len(blocking) > 0 {
-		return "", false, nil, blocking, nil
+		return "", false, nil, blocking, heldDetails, nil
 	}
 
 	reachable := map[string]bool{"": true}
@@ -2029,9 +2137,9 @@ func clampPackageLock(ctx context.Context, vc *verdictClient, pkgJSONText, baseL
 
 	out, err := marshalJSONNoEscape(head)
 	if err != nil {
-		return "", false, nil, nil, err
+		return "", false, nil, nil, nil, err
 	}
-	return out, out != headLockText, clamped, nil, nil
+	return out, out != headLockText, clamped, nil, heldDetails, nil
 }
 
 func copyStringMap(m map[string]string) map[string]string {

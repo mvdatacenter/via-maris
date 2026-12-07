@@ -2367,3 +2367,157 @@ held-pkg@^2.0.0:
 		t.Errorf("pass 2 log for #106 missing blocking reason:\n%s", pass2Log)
 	}
 }
+
+func TestClampDependabotDoesNotRevertLockfileOnlyPRToBase(t *testing.T) {
+	t.Run("yarn.lock lockfile-only bump to held direct dep blocks instead of reverting", func(t *testing.T) {
+		env := newClampTestEnv(t, 20)
+		fooBase := env.reg.add(t, "foo", "1.2.2", 60*day, nil)
+		fooHeld := env.reg.add(t, "foo", "1.2.3", 1*day, nil)
+
+		pkgJSON := `{"name":"app","version":"1.0.0","dependencies":{"foo":"^1.0.0"}}` + "\n"
+		baseLock := fmt.Sprintf(`# yarn lockfile v1
+
+foo@^1.0.0:
+  version "1.2.2"
+  resolved "https://registry.yarnpkg.com/foo/-/foo-1.2.2.tgz#%s"
+  integrity %s
+`, fooBase.shasum, fooBase.integrity)
+		headLock := fmt.Sprintf(`# yarn lockfile v1
+
+
+foo@^1.0.0:
+  version "1.2.3"
+  resolved "https://registry.yarnpkg.com/foo/-/foo-1.2.3.tgz#%s"
+  integrity %s
+`, fooHeld.shasum, fooHeld.integrity)
+
+		env.gh.repos = []map[string]any{repo("mvdatacenter/app", false)}
+		env.gh.prs["mvdatacenter/app"] = []pullRequest{
+			makePR(95, dependabotLogin, "mvdatacenter/app", "mvdatacenter/app", "dependabot/npm_and_yarn/foo-1.2.3", "head-95", "base-95"),
+		}
+		env.gh.prFiles["mvdatacenter/app#95"] = []pullFile{
+			{Filename: "yarn.lock", Status: "modified"},
+		}
+		env.gh.files["mvdatacenter/app@head-95:package.json"] = pkgJSON
+		env.gh.files["mvdatacenter/app@head-95:yarn.lock"] = headLock
+		env.gh.files["mvdatacenter/app@base-95:yarn.lock"] = baseLock
+
+		if err := env.run.run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if len(env.gh.refUpdates) != 0 {
+			t.Fatalf("refUpdates = %+v, want 0 (must not revert lockfile-only PR to base)", env.gh.refUpdates)
+		}
+		c := env.gh.comments["mvdatacenter/app#95"]
+		if len(c) != 1 {
+			t.Fatalf("comments = %+v, want 1 blocking notice", c)
+		}
+		wantContains(t, c[0].Body, "<!-- via-maris-clamp: head=head-95 -->", "foo@1.2.3", "revert", "release-age hold until ")
+	})
+
+	t.Run("package-lock.json lockfile-only bump to held direct dep blocks instead of reverting", func(t *testing.T) {
+		env := newClampTestEnv(t, 20)
+		fooBase := env.reg.add(t, "foo", "1.2.2", 60*day, nil)
+		fooHeld := env.reg.add(t, "foo", "1.2.3", 1*day, nil)
+
+		pkgJSON := `{"name":"app","version":"1.0.0","dependencies":{"foo":"^1.0.0"}}` + "\n"
+		baseLock, _ := marshalJSONNoEscape(map[string]any{
+			"name": "app", "version": "1.0.0", "lockfileVersion": 3,
+			"packages": map[string]any{
+				"":                 map[string]any{"name": "app", "version": "1.0.0", "dependencies": map[string]string{"foo": "^1.0.0"}},
+				"node_modules/foo": map[string]any{"version": "1.2.2", "resolved": "https://registry.npmjs.org/foo/-/foo-1.2.2.tgz", "integrity": fooBase.integrity},
+			},
+		})
+		headLock, _ := marshalJSONNoEscape(map[string]any{
+			"name": "app", "version": "1.0.0", "lockfileVersion": 3,
+			"packages": map[string]any{
+				"":                 map[string]any{"name": "app", "version": "1.0.0", "dependencies": map[string]string{"foo": "^1.0.0"}},
+				"node_modules/foo": map[string]any{"version": "1.2.3", "resolved": "https://registry.npmjs.org/foo/-/foo-1.2.3.tgz", "integrity": fooHeld.integrity},
+			},
+		})
+
+		env.gh.repos = []map[string]any{repo("mvdatacenter/app", false)}
+		env.gh.prs["mvdatacenter/app"] = []pullRequest{
+			makePR(96, dependabotLogin, "mvdatacenter/app", "mvdatacenter/app", "dependabot/npm_and_yarn/foo-1.2.3", "head-96", "base-96"),
+		}
+		env.gh.prFiles["mvdatacenter/app#96"] = []pullFile{
+			{Filename: "package-lock.json", Status: "modified"},
+		}
+		env.gh.files["mvdatacenter/app@head-96:package.json"] = pkgJSON
+		env.gh.files["mvdatacenter/app@head-96:package-lock.json"] = headLock
+		env.gh.files["mvdatacenter/app@base-96:package-lock.json"] = baseLock
+
+		if err := env.run.run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if len(env.gh.refUpdates) != 0 {
+			t.Fatalf("refUpdates = %+v, want 0 (must not revert lockfile-only PR to base)", env.gh.refUpdates)
+		}
+		c := env.gh.comments["mvdatacenter/app#96"]
+		if len(c) != 1 {
+			t.Fatalf("comments = %+v, want 1 blocking notice", c)
+		}
+		wantContains(t, c[0].Body, "<!-- via-maris-clamp: head=head-96 -->", "foo@1.2.3", "revert", "release-age hold until ")
+	})
+
+	t.Run("lockfile-only PR keeping a served bump still clamps a held shared dep", func(t *testing.T) {
+		env := newClampTestEnv(t, 20)
+		ocOld := env.reg.add(t, "openid-client", "6.8.8", 60*day, map[string]string{"jose": "^6.2.12"})
+		ocNew := env.reg.add(t, "openid-client", "6.8.9", 35*day, map[string]string{"jose": "^6.2.15"})
+		joseBase := env.reg.add(t, "jose", "6.2.14", 60*day, nil)
+		env.reg.add(t, "jose", "6.2.15", 36*day, nil)
+		joseHeld := env.reg.add(t, "jose", "6.3.0", 2*day, nil)
+
+		pkgJSON := `{"name":"app","version":"1.0.0","dependencies":{"jose":"^6.2.14","openid-client":"^6.8.0"}}` + "\n"
+		baseLock := fmt.Sprintf(`# yarn lockfile v1
+
+jose@^6.2.12, jose@^6.2.14:
+  version "6.2.14"
+  resolved "https://registry.yarnpkg.com/jose/-/jose-6.2.14.tgz#%s"
+  integrity %s
+
+openid-client@^6.8.0:
+  version "6.8.8"
+  resolved "https://registry.yarnpkg.com/openid-client/-/openid-client-6.8.8.tgz#%s"
+  integrity %s
+  dependencies:
+    jose "^6.2.12"
+`, joseBase.shasum, joseBase.integrity, ocOld.shasum, ocOld.integrity)
+		headLock := fmt.Sprintf(`# yarn lockfile v1
+
+jose@^6.2.14, jose@^6.2.15:
+  version "6.3.0"
+  resolved "https://registry.yarnpkg.com/jose/-/jose-6.3.0.tgz#%s"
+  integrity %s
+
+openid-client@^6.8.0:
+  version "6.8.9"
+  resolved "https://registry.yarnpkg.com/openid-client/-/openid-client-6.8.9.tgz#%s"
+  integrity %s
+  dependencies:
+    jose "^6.2.15"
+`, joseHeld.shasum, joseHeld.integrity, ocNew.shasum, ocNew.integrity)
+
+		env.gh.repos = []map[string]any{repo("mvdatacenter/app", false)}
+		env.gh.prs["mvdatacenter/app"] = []pullRequest{
+			makePR(97, dependabotLogin, "mvdatacenter/app", "mvdatacenter/app", "dependabot/npm_and_yarn/openid-client-6.8.9", "head-97", "base-97"),
+		}
+		env.gh.prFiles["mvdatacenter/app#97"] = []pullFile{
+			{Filename: "yarn.lock", Status: "modified"},
+		}
+		env.gh.files["mvdatacenter/app@head-97:package.json"] = pkgJSON
+		env.gh.files["mvdatacenter/app@head-97:yarn.lock"] = headLock
+		env.gh.files["mvdatacenter/app@base-97:yarn.lock"] = baseLock
+
+		if err := env.run.run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if len(env.gh.refUpdates) != 1 {
+			t.Fatalf("refUpdates = %+v, want 1 clamp commit preserving openid-client@6.8.9", env.gh.refUpdates)
+		}
+		after := fetchYarnLockTarballs(t, env.gw, env.gh.refUpdates[0].Files["yarn.lock"])
+		if after["openid-client@6.8.9"] != http.StatusOK || after["jose@6.2.15"] != http.StatusOK || len(after) != 2 {
+			t.Errorf("clamped tarballs = %v, want openid-client@6.8.9 and jose@6.2.15 served", after)
+		}
+	})
+}
