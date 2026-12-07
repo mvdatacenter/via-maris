@@ -99,8 +99,17 @@ func mergeDependencyFile(name, ancestor, head, target string) (string, error) {
 		return head, nil
 	}
 	switch name {
-	case "package.json", "package-lock.json":
+	case "package.json":
 		return mergeJSONFile(ancestor, head, target)
+	case "package-lock.json":
+		merged, err := mergeJSONFile(ancestor, head, target)
+		if err != nil {
+			return "", err
+		}
+		if dep := unresolvedLockDependency(merged); dep != "" {
+			return "", fmt.Errorf("%w: the merged lockfile has no entry for %s", errMergeUnresolved, dep)
+		}
+		return merged, nil
 	case "yarn.lock":
 		return mergeYarnLockFile(ancestor, head, target)
 	}
@@ -110,6 +119,13 @@ func mergeDependencyFile(name, ancestor, head, target string) (string, error) {
 type jsonObject struct {
 	keys []string
 	vals map[string]any
+}
+
+func (o *jsonObject) get(k string) any {
+	if o == nil {
+		return nil
+	}
+	return o.vals[k]
 }
 
 type jsonMissing struct{}
@@ -503,7 +519,67 @@ func mergeYarnLockFile(ancestor, head, target string) (string, error) {
 		}
 		merged = append(merged, pick)
 	}
+	for _, e := range merged {
+		for _, dep := range sortedMapKeys(e.dependencies) {
+			if sel := dep + "@" + e.dependencies[dep]; owner[sel] == "" {
+				return "", fmt.Errorf("%w: the merged lockfile has no entry for %s, which %s needs", errMergeUnresolved, sel, e.selectors[0])
+			}
+		}
+	}
 	return yarnLockText(t.header, merged), nil
+}
+
+// npm leaves optional dependencies and optional peers out of a lockfile when they do not install,
+// so only required ones must resolve.
+func unresolvedLockDependency(text string) string {
+	v, err := decodeOrderedJSON(text)
+	if err != nil {
+		return ""
+	}
+	root, _ := v.(*jsonObject)
+	if root == nil {
+		return ""
+	}
+	pkgObj, _ := root.vals["packages"].(*jsonObject)
+	if pkgObj == nil {
+		return ""
+	}
+	pkgs := map[string]any{}
+	for _, k := range pkgObj.keys {
+		pkgs[k] = pkgObj.vals[k]
+	}
+	names := func(entry *jsonObject, field string) []string {
+		deps, _ := entry.vals[field].(*jsonObject)
+		if deps == nil {
+			return nil
+		}
+		return deps.keys
+	}
+	for _, path := range pkgObj.keys {
+		entry, _ := pkgObj.vals[path].(*jsonObject)
+		if entry == nil || entry.vals["link"] == true {
+			continue
+		}
+		need := names(entry, "dependencies")
+		if !strings.Contains(path, "node_modules/") {
+			need = append(need, names(entry, "devDependencies")...)
+		}
+		meta, _ := entry.vals["peerDependenciesMeta"].(*jsonObject)
+		for _, peer := range names(entry, "peerDependencies") {
+			if m, _ := meta.get(peer).(*jsonObject); m == nil || m.vals["optional"] != true {
+				need = append(need, peer)
+			}
+		}
+		for _, dep := range need {
+			if resolveNodeModulePath(pkgs, path, dep) == "" {
+				if path == "" {
+					return dep
+				}
+				return dep + " (needed by " + path + ")"
+			}
+		}
+	}
+	return ""
 }
 
 // yarnLockText writes entries under the header exactly as it was read, blank lines included:
