@@ -958,14 +958,16 @@ func TestWebProxyClosesTunnelsBeforeWaitingOnHTTPReads(t *testing.T) {
 	defer reader.Close()
 	io.WriteString(reader, getReq("http://served.example/stream"))
 	<-streaming
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	err = env.proxy.shutdown(ctx, env.server.Config)
-	if err == nil || strings.Contains(err.Error(), "tunnels still open") {
-		t.Errorf("shutdown returned %v; want only the http read outlasting the bound", err)
-	}
+	done := make(chan error, 1)
+	go func() { done <- env.proxy.shutdown(ctx, env.server.Config) }()
 	if line := env.log.next(t); line["verdict"] != "served" || line["reason"] != "connect" {
-		t.Errorf("log line %v, want the tunnel's served connect", line)
+		t.Errorf("log line %v, want the tunnel's served connect while the http read is still open", line)
+	}
+	release <- struct{}{}
+	if err := <-done; err != nil {
+		t.Errorf("shutdown returned %v once the http read finished", err)
 	}
 }
 
