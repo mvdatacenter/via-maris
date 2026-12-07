@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -19,6 +20,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -198,6 +200,7 @@ var webSeriesKinds = []webSeries{
 	{"refused", "not_tls", ""},
 	{"refused", "port", ""},
 	{"failed", "upstream_error", ""},
+	{"failed", "client_error", ""},
 }
 
 type webProxy struct {
@@ -206,7 +209,13 @@ type webProxy struct {
 	lookup       func(ctx context.Context, network, host string) ([]netip.Addr, error)
 	dial         func(ctx context.Context, network, addr string) (net.Conn, error)
 	helloTimeout time.Duration
+	idleTimeout  time.Duration
 	transport    *http.Transport
+
+	tunnelMu sync.Mutex
+	closing  bool
+	tunnels  map[net.Conn]struct{}
+	open     sync.WaitGroup
 
 	logMu sync.Mutex
 	log   *json.Encoder
@@ -222,6 +231,8 @@ func newWebProxy(refused map[string]string, note string, logw io.Writer) *webPro
 		lookup:       net.DefaultResolver.LookupNetIP,
 		dial:         (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
 		helloTimeout: 10 * time.Second,
+		idleTimeout:  10 * time.Minute,
+		tunnels:      map[net.Conn]struct{}{},
 		log:          json.NewEncoder(logw),
 		counts:       map[webSeries]uint64{},
 	}
@@ -423,64 +434,169 @@ func (p *webProxy) connect(w http.ResponseWriter, r *http.Request, e *webEntry) 
 		return
 	}
 	defer client.Close()
+	if !p.track(client, upstream) {
+		p.finish(e, "failed", "client_error", "the proxy is shutting down")
+		return
+	}
+	defer p.untrack(client, upstream)
 	if _, err = brw.WriteString("HTTP/1.1 200 Connection established\r\n\r\n"); err == nil {
 		err = brw.Flush()
 	}
 	if err != nil {
-		p.finish(e, "failed", "upstream_error", "answering the CONNECT: "+err.Error())
+		p.finish(e, "failed", "client_error", "answering the CONNECT: "+err.Error())
 		return
 	}
 
 	var hello bytes.Buffer
 	client.SetReadDeadline(time.Now().Add(p.helloTimeout))
-	name, isTLS := readServerName(io.TeeReader(brw.Reader, &hello))
+	name, ech, isTLS := readServerName(io.TeeReader(brw.Reader, &hello))
 	client.SetReadDeadline(time.Time{})
 	e.up = int64(hello.Len())
-	if !isTLS {
+	switch {
+	case hello.Len() == 0:
+		p.finish(e, "failed", "client_error", fmt.Sprintf("the client sent nothing within %s", p.helloTimeout))
+		return
+	case !isTLS:
 		p.finish(e, "refused", "not_tls", "the tunnel did not open with a TLS ClientHello")
 		return
-	}
-	if normalizeHost(name) != e.host {
+	case ech:
+		name = "encrypted client hello, outer server name " + name
+	case normalizeHost(name) != e.host:
 		if name == "" {
 			name = "no server name"
 		}
 		p.finish(e, "refused", "sni_mismatch", "server name "+name)
 		return
+	default:
+		name = "server name " + name
 	}
 	if _, err := upstream.Write(hello.Bytes()); err != nil {
 		p.finish(e, "failed", "upstream_error", err.Error())
 		return
 	}
+	activity := &tunnelActivity{idle: p.idleTimeout}
+	activity.touch()
+	fromClient := io.MultiReader(io.LimitReader(brw.Reader, int64(brw.Reader.Buffered())), &idleConn{client, activity})
 	down := make(chan int64, 1)
 	go func() {
-		n, _ := io.Copy(client, upstream)
+		n, _ := io.Copy(&idleConn{client, activity}, &idleConn{upstream, activity})
 		// The server has finished sending, so the session is over; closing
 		// the client ends the copy below if the client is still open.
 		client.Close()
 		down <- n
 	}()
-	n, _ := io.Copy(upstream, brw.Reader)
+	n, _ := io.Copy(&idleConn{upstream, activity}, fromClient)
 	if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
 		cw.CloseWrite()
 	}
 	e.up += n
 	e.down = <-down
-	p.finish(e, "served", "connect", "server name "+name)
+	p.finish(e, "served", "connect", name)
 }
 
-func readServerName(r io.Reader) (name string, isTLS bool) {
+func (p *webProxy) track(conns ...net.Conn) bool {
+	p.tunnelMu.Lock()
+	defer p.tunnelMu.Unlock()
+	if p.closing {
+		return false
+	}
+	for _, c := range conns {
+		p.tunnels[c] = struct{}{}
+	}
+	p.open.Add(1)
+	return true
+}
+
+func (p *webProxy) untrack(conns ...net.Conn) {
+	p.tunnelMu.Lock()
+	for _, c := range conns {
+		delete(p.tunnels, c)
+	}
+	p.tunnelMu.Unlock()
+	p.open.Done()
+}
+
+func (p *webProxy) closeTunnels() {
+	p.tunnelMu.Lock()
+	defer p.tunnelMu.Unlock()
+	p.closing = true
+	for c := range p.tunnels {
+		c.Close()
+	}
+}
+
+func (p *webProxy) waitTunnels(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		p.open.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("tunnels still open at shutdown: %w", ctx.Err())
+	}
+}
+
+type tunnelActivity struct {
+	idle time.Duration
+	last atomic.Int64
+}
+
+func (a *tunnelActivity) touch() { a.last.Store(time.Now().UnixNano()) }
+
+func (a *tunnelActivity) quietFor() time.Duration {
+	return time.Since(time.Unix(0, a.last.Load()))
+}
+
+// A read that times out while the other direction still carries bytes waits on.
+type idleConn struct {
+	net.Conn
+	a *tunnelActivity
+}
+
+func (c *idleConn) Read(b []byte) (int, error) {
+	for {
+		c.Conn.SetReadDeadline(time.Now().Add(c.a.idle))
+		n, err := c.Conn.Read(b)
+		if n > 0 {
+			c.a.touch()
+		}
+		var ne net.Error
+		if n == 0 && errors.As(err, &ne) && ne.Timeout() && c.a.quietFor() < c.a.idle {
+			continue
+		}
+		return n, err
+	}
+}
+
+func (c *idleConn) Write(b []byte) (int, error) {
+	c.Conn.SetWriteDeadline(time.Now().Add(c.a.idle))
+	n, err := c.Conn.Write(b)
+	if n > 0 {
+		c.a.touch()
+	}
+	return n, err
+}
+
+func readServerName(r io.Reader) (name string, ech, isTLS bool) {
 	var hello *tls.ClientHelloInfo
 	errRead := errors.New("hello read")
 	_ = tls.Server(readOnlyConn{r}, &tls.Config{
+		GetEncryptedClientHelloKeys: func(h *tls.ClientHelloInfo) ([]tls.EncryptedClientHelloKey, error) {
+			hello, ech = h, true
+			return nil, errRead
+		},
 		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
 			hello = h
 			return nil, errRead
 		},
 	}).Handshake()
 	if hello == nil {
-		return "", false
+		return "", false, false
 	}
-	return hello.ServerName, true
+	return hello.ServerName, ech, true
 }
 
 type readOnlyConn struct{ r io.Reader }
@@ -536,13 +652,13 @@ func (p *webProxy) plain(w http.ResponseWriter, r *http.Request, e *webEntry) {
 	}
 	defer func() {
 		if v := recover(); v != nil {
-			e.up, e.down = body.n, cw.n
+			e.up, e.down = body.n+atomic.LoadInt64(&cw.upgradedUp), atomic.LoadInt64(&cw.n)
 			p.finish(e, "failed", "upstream_error", "the response was cut off after its headers")
 			panic(v)
 		}
 	}()
 	rp.ServeHTTP(cw, r.WithContext(context.WithValue(r.Context(), checkedAddrs{}, addrs)))
-	e.up, e.down = body.n, cw.n
+	e.up, e.down = body.n+atomic.LoadInt64(&cw.upgradedUp), atomic.LoadInt64(&cw.n)
 	if failure != nil {
 		p.finish(e, "failed", "upstream_error", failure.Error())
 		return
@@ -565,8 +681,9 @@ func (c *countingReader) Close() error { return c.r.Close() }
 
 type countingWriter struct {
 	http.ResponseWriter
-	n      int64
-	status int
+	n          int64
+	upgradedUp int64
+	status     int
 }
 
 func (c *countingWriter) WriteHeader(code int) {
@@ -581,13 +698,39 @@ func (c *countingWriter) Write(b []byte) (int, error) {
 		c.status = http.StatusOK
 	}
 	n, err := c.ResponseWriter.Write(b)
-	c.n += int64(n)
+	atomic.AddInt64(&c.n, int64(n))
 	return n, err
 }
 
-// Unwrap lets the reverse proxy flush a streamed answer and take over an
-// upgraded connection through the writer underneath.
+// Unwrap lets the reverse proxy flush a streamed answer through the writer
+// underneath.
 func (c *countingWriter) Unwrap() http.ResponseWriter { return c.ResponseWriter }
+
+func (c *countingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, brw, err := http.NewResponseController(c.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	counted := &countingConn{Conn: conn, w: c}
+	return counted, bufio.NewReadWriter(bufio.NewReader(io.MultiReader(brw.Reader, counted)), bufio.NewWriter(counted)), nil
+}
+
+type countingConn struct {
+	net.Conn
+	w *countingWriter
+}
+
+func (c *countingConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	atomic.AddInt64(&c.w.upgradedUp, int64(n))
+	return n, err
+}
+
+func (c *countingConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	atomic.AddInt64(&c.w.n, int64(n))
+	return n, err
+}
 
 func (p *webProxy) metrics(w http.ResponseWriter, r *http.Request) {
 	p.countMu.Lock()
@@ -662,6 +805,8 @@ func webProxyMain(path string) error {
 	shutdown, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	srv.Shutdown(shutdown)
+	p.closeTunnels()
+	err = p.waitTunnels(shutdown)
 	metricsSrv.Shutdown(shutdown)
-	return nil
+	return err
 }

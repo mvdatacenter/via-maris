@@ -504,8 +504,8 @@ func TestWebProxyReportsAFailedConnectAnswer(t *testing.T) {
 	env := newWebProxyEnv(t, upstream, nil)
 	env.proxy.ServeHTTP(deadHijacker{httptest.NewRecorder()}, httptest.NewRequest(http.MethodConnect, "served.example:443", nil))
 	line := env.log.next(t)
-	if line["verdict"] != "failed" || line["reason"] != "upstream_error" || !strings.HasPrefix(line["detail"].(string), "answering the CONNECT") {
-		t.Errorf("log line %v, want failed upstream_error answering the CONNECT", line)
+	if line["verdict"] != "failed" || line["reason"] != "client_error" || !strings.HasPrefix(line["detail"].(string), "answering the CONNECT") {
+		t.Errorf("log line %v, want failed client_error answering the CONNECT", line)
 	}
 }
 
@@ -613,6 +613,175 @@ func TestWebProxyClosesATunnelThatDoesNotOpenWithTLS(t *testing.T) {
 	wantContains(t, env.scrape(t), `via_maris_web_requests_total{verdict="refused",reason="not_tls"} 1`+"\n")
 }
 
+func TestWebProxyCountsASilentClientAsAFailure(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.NotFoundHandler())
+	defer upstream.Close()
+	env := newWebProxyEnv(t, upstream, nil)
+	env.proxy.helloTimeout = 100 * time.Millisecond
+	resp, _, _, br := env.send(t, connectReq("served.example:443"))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status %d, want 200", resp.StatusCode)
+	}
+	io.ReadAll(br)
+	line := env.log.next(t)
+	if line["verdict"] != "failed" || line["reason"] != "client_error" {
+		t.Errorf("log line %v, want failed client_error", line)
+	}
+	wantContains(t, fmt.Sprint(line["detail"]), "sent nothing")
+	wantContains(t, env.scrape(t), `via_maris_web_requests_total{verdict="refused",reason="not_tls"} 0`+"\n")
+}
+
+func echClientHello(t *testing.T, outerName string) []byte {
+	t.Helper()
+	near, far := net.Pipe()
+	go tls.Client(near, &tls.Config{ServerName: outerName}).Handshake()
+	defer near.Close()
+	defer far.Close()
+	header := make([]byte, 5)
+	if _, err := io.ReadFull(far, header); err != nil {
+		t.Fatal(err)
+	}
+	record := make([]byte, int(header[3])<<8|int(header[4]))
+	if _, err := io.ReadFull(far, record); err != nil {
+		t.Fatal(err)
+	}
+	ext := []byte{0xfe, 0x0d, 0x00, 0x04, 0x00, 0x00, 0x01, 0x00}
+	body := record[4:]
+	at := 2 + 32
+	at += 1 + int(body[at])
+	at += 2 + (int(body[at])<<8 | int(body[at+1]))
+	at += 1 + int(body[at])
+	extLen := int(body[at])<<8 | int(body[at+1]) + len(ext)
+	body[at], body[at+1] = byte(extLen>>8), byte(extLen)
+	body = append(body, ext...)
+	hsLen := len(body)
+	out := append([]byte{header[0], header[1], header[2], byte((hsLen + 4) >> 8), byte(hsLen + 4)},
+		record[0], byte(hsLen>>16), byte(hsLen>>8), byte(hsLen))
+	return append(out, body...)
+}
+
+func TestWebProxyServesAnEncryptedClientHelloTunnel(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.NotFoundHandler())
+	defer upstream.Close()
+	env := newWebProxyEnv(t, upstream, nil)
+	resp, _, conn, br := env.send(t, connectReq("served.example:443"))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status %d, want 200", resp.StatusCode)
+	}
+	if _, err := conn.Write(echClientHello(t, "cloudflare-ech.com")); err != nil {
+		t.Fatal(err)
+	}
+	if answer, _ := io.ReadAll(br); len(answer) == 0 {
+		t.Error("the upstream's answer to the hello did not come back through the tunnel")
+	}
+	line := env.log.next(t)
+	if line["verdict"] != "served" || line["reason"] != "connect" {
+		t.Errorf("log line %v, want served connect", line)
+	}
+	wantContains(t, fmt.Sprint(line["detail"]), "encrypted client hello, outer server name cloudflare-ech.com")
+}
+
+func openTunnel(t *testing.T, env *webProxyEnv) *tls.Conn {
+	t.Helper()
+	resp, _, conn, br := env.send(t, connectReq("served.example:443"))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status %d, want 200", resp.StatusCode)
+	}
+	tc := tls.Client(&bufferedConn{Conn: conn, r: br}, &tls.Config{ServerName: "served.example", InsecureSkipVerify: true})
+	if _, err := io.WriteString(tc, "GET / HTTP/1.1\r\nHost: served.example\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := http.ReadResponse(bufio.NewReader(tc), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, got.Body)
+	return tc
+}
+
+func TestWebProxyEndsAnIdleTunnel(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer upstream.Close()
+	env := newWebProxyEnv(t, upstream, nil)
+	env.proxy.idleTimeout = 200 * time.Millisecond
+	tc := openTunnel(t, env)
+	line := env.log.next(t)
+	if line["verdict"] != "served" || line["reason"] != "connect" {
+		t.Errorf("log line %v, want served connect once the tunnel went idle", line)
+	}
+	if _, err := tc.Read(make([]byte, 1)); err == nil {
+		t.Error("the idle tunnel is still open")
+	}
+}
+
+func TestWebProxyLogsOpenTunnelsAtShutdown(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer upstream.Close()
+	env := newWebProxyEnv(t, upstream, nil)
+	openTunnel(t, env)
+	env.proxy.closeTunnels()
+	line := env.log.next(t)
+	if line["verdict"] != "served" || line["reason"] != "connect" {
+		t.Errorf("log line %v, want served connect for the tunnel closed at shutdown", line)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := env.proxy.waitTunnels(ctx); err != nil {
+		t.Fatal(err)
+	}
+	late, err := net.Dial("tcp", env.server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer late.Close()
+	io.WriteString(late, connectReq("served.example:443"))
+	if answer, _ := io.ReadAll(late); len(answer) > 0 {
+		t.Errorf("answered %q during shutdown; want the connection closed", answer)
+	}
+	if line := env.log.next(t); line["verdict"] != "failed" || line["reason"] != "client_error" {
+		t.Errorf("log line %v, want failed client_error for a tunnel asked for during shutdown", line)
+	}
+}
+
+func TestWebProxyCountsAnUpgradedHTTPConnection(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Connection", "Upgrade")
+		w.Header().Set("Upgrade", "echo")
+		w.WriteHeader(http.StatusSwitchingProtocols)
+		conn, brw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 5)
+		if _, err := io.ReadFull(brw, buf); err == nil {
+			conn.Write(buf)
+		}
+	}))
+	defer upstream.Close()
+	env := newWebProxyEnv(t, nil, upstream)
+	conn, err := net.Dial("tcp", env.server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	io.WriteString(conn, "GET http://served.example/ws HTTP/1.1\r\nHost: served.example\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n")
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("answer %v, %v; want 101", resp, err)
+	}
+	io.WriteString(conn, "hello")
+	echo := make([]byte, 5)
+	if _, err := io.ReadFull(br, echo); err != nil || string(echo) != "hello" {
+		t.Fatalf("echo %q, %v", echo, err)
+	}
+	line := env.log.next(t)
+	if up, down := line["bytes_up"].(float64), line["bytes_down"].(float64); up < 5 || down < 5 {
+		t.Errorf("bytes up %v, down %v; the upgraded connection carried 5 each way", up, down)
+	}
+}
+
 func TestWebProxyServesAnHTTPRead(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Proxy-Authorization") != "" {
@@ -710,6 +879,7 @@ func TestWebProxyCreatesEveryRefusedHostSeriesAtZero(t *testing.T) {
 		`{verdict="refused",reason="not_tls"} 0`,
 		`{verdict="refused",reason="port"} 0`,
 		`{verdict="failed",reason="upstream_error"} 0`,
+		`{verdict="failed",reason="client_error"} 0`,
 	} {
 		wantContains(t, metrics, "via_maris_web_requests_total"+s+"\n")
 	}
