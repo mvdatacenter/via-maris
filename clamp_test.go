@@ -1752,6 +1752,8 @@ func TestParseNPMSelector(t *testing.T) {
 		{"@", "", "", false, false},
 		{"foo", "", "", false, false},
 		{"@scope/pkg", "", "", false, false},
+		{"foo@npm:@badscope", "", "", false, false},
+		{"foo@npm:@badscope@1.0.0", "", "", false, false},
 	}
 	for _, tc := range cases {
 		pkg, rng, reg, ok := parseNPMSelector(tc.sel)
@@ -1874,10 +1876,11 @@ string-width@^4.2.0:
 
 func TestVerdictClientPrefetchStatus(t *testing.T) {
 	var (
-		mu       sync.Mutex
-		inFlight int
-		maxSeen  int
-		calls    = map[string]int{}
+		mu         sync.Mutex
+		inFlight   int
+		maxSeen    int
+		gateClosed bool
+		calls      = map[string]int{}
 	)
 	gate := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1888,15 +1891,11 @@ func TestVerdictClientPrefetchStatus(t *testing.T) {
 		if inFlight > maxSeen {
 			maxSeen = inFlight
 		}
-		cur := inFlight
-		mu.Unlock()
-		if cur >= 4 {
-			select {
-			case <-gate:
-			default:
-				close(gate)
-			}
+		if inFlight >= 4 && !gateClosed {
+			gateClosed = true
+			close(gate)
 		}
+		mu.Unlock()
 		select {
 		case <-gate:
 		case <-time.After(2 * time.Second):
@@ -1948,5 +1947,10 @@ func TestVerdictClientPrefetchStatus(t *testing.T) {
 	}
 	if err := vc.prefetchStatus(context.Background(), []string{"missing-pkg"}); err == nil || !strings.Contains(err.Error(), "404") {
 		t.Errorf("prefetchStatus(missing-pkg) = %v, want 404 error", err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := vc.prefetchStatus(canceledCtx, []string{"uncached-pkg"}); err != context.Canceled {
+		t.Errorf("prefetchStatus(canceledCtx) = %v, want context.Canceled", err)
 	}
 }

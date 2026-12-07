@@ -288,7 +288,10 @@ func (vc *verdictClient) prefetchStatus(ctx context.Context, pkgs []string) erro
 		}()
 	}
 	wg.Wait()
-	return firstErr
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }
 
 type clampStats struct {
@@ -926,6 +929,9 @@ func parseNPMSelector(sel string) (pkg, rng string, registry bool, ok bool) {
 		if target, targetRng, hasRange := splitNPMSelector(spec); hasRange {
 			pkg, rng = target, targetRng
 		} else {
+			if strings.Contains(spec[1:], "@") || (spec[0] == '@' && !strings.Contains(spec, "/")) {
+				return "", "", false, false
+			}
 			pkg, rng = spec, "*"
 		}
 	}
