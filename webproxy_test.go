@@ -628,7 +628,9 @@ func TestWebProxyCountsASilentClientAsAFailure(t *testing.T) {
 		t.Errorf("log line %v, want failed client_error", line)
 	}
 	wantContains(t, fmt.Sprint(line["detail"]), "sent nothing")
-	wantContains(t, env.scrape(t), `via_maris_web_requests_total{verdict="refused",reason="not_tls"} 0`+"\n")
+	scrape := env.scrape(t)
+	wantContains(t, scrape, `via_maris_web_requests_total{verdict="refused",reason="not_tls"} 0`+"\n")
+	wantContains(t, scrape, `via_maris_web_requests_total{verdict="failed",reason="client_error"} 1`+"\n")
 }
 
 func echClientHello(t *testing.T, outerName string) []byte {
@@ -645,12 +647,36 @@ func echClientHello(t *testing.T, outerName string) []byte {
 	if _, err := io.ReadFull(far, record); err != nil {
 		t.Fatal(err)
 	}
+	if header[0] != 22 || len(record) < 4 || record[0] != 1 || int(record[1])<<16|int(record[2])<<8|int(record[3]) != len(record)-4 {
+		t.Fatalf("crypto/tls did not write one ClientHello in one record: header % x", header)
+	}
 	ext := []byte{0xfe, 0x0d, 0x00, 0x04, 0x00, 0x00, 0x01, 0x00}
 	body := record[4:]
 	at := 2 + 32
-	at += 1 + int(body[at])
-	at += 2 + (int(body[at])<<8 | int(body[at+1]))
-	at += 1 + int(body[at])
+	field := func(lenBytes int) {
+		if at+lenBytes > len(body) {
+			t.Fatalf("ClientHello ends at byte %d, inside a length field", len(body))
+		}
+		n := int(body[at])
+		if lenBytes == 2 {
+			n = n<<8 | int(body[at+1])
+		}
+		at += lenBytes + n
+	}
+	field(1)
+	field(2)
+	field(1)
+	if at+2 > len(body) {
+		t.Fatalf("ClientHello has no extensions block")
+	}
+	for e := at + 2; e < len(body); e += 4 + (int(body[e+2])<<8 | int(body[e+3])) {
+		if e+4 > len(body) {
+			t.Fatalf("ClientHello extension at byte %d runs past its end", e)
+		}
+		if body[e] == 0xfe && body[e+1] == 0x0d {
+			t.Fatal("crypto/tls already wrote an Encrypted Client Hello extension")
+		}
+	}
 	extLen := int(body[at])<<8 | int(body[at+1]) + len(ext)
 	body[at], body[at+1] = byte(extLen>>8), byte(extLen)
 	body = append(body, ext...)
@@ -812,12 +838,28 @@ func TestWebProxyLogsOpenTunnelsAtShutdown(t *testing.T) {
 	}
 	defer late.Close()
 	io.WriteString(late, connectReq("served.example:443"))
-	if answer, _ := io.ReadAll(late); len(answer) > 0 {
-		t.Errorf("answered %q during shutdown; want the connection closed", answer)
+	if resp, err := http.ReadResponse(bufio.NewReader(late), nil); err != nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("answer %v, %v during shutdown; want 503", resp, err)
 	}
-	if line := env.log.next(t); line["verdict"] != "failed" || line["reason"] != "shutdown" {
-		t.Errorf("log line %v, want failed shutdown for a tunnel asked for during shutdown", line)
+	if line := env.log.next(t); line["verdict"] != "failed" || line["reason"] != "shutdown" || line["host"] != "served.example" {
+		t.Errorf("log line %v, want failed shutdown for served.example, asked for during shutdown", line)
 	}
+	wantContains(t, env.scrape(t), `via_maris_web_requests_total{verdict="failed",reason="shutdown"} 1`+"\n")
+}
+
+func TestWebProxyAnswersAnHTTPReadDuringShutdown(t *testing.T) {
+	upstream := httptest.NewServer(http.NotFoundHandler())
+	defer upstream.Close()
+	env := newWebProxyEnv(t, nil, upstream)
+	env.proxy.closeTunnels()
+	resp, _, _, _ := env.send(t, getReq("http://served.example/"))
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("status %d during shutdown, want 503", resp.StatusCode)
+	}
+	if line := env.log.next(t); line["verdict"] != "failed" || line["reason"] != "shutdown" || line["host"] != "served.example" {
+		t.Errorf("log line %v, want failed shutdown for served.example", line)
+	}
+	wantContains(t, env.scrape(t), `via_maris_web_requests_total{verdict="failed",reason="shutdown"} 1`+"\n")
 }
 
 func TestWebProxyCountsAnUpgradedHTTPConnection(t *testing.T) {
@@ -857,6 +899,7 @@ func TestWebProxyCountsAnUpgradedHTTPConnection(t *testing.T) {
 	if up, down := line["bytes_up"].(float64), line["bytes_down"].(float64); up < 5 || down < 5 {
 		t.Errorf("bytes up %v, down %v; the upgraded connection carried 5 each way", up, down)
 	}
+	wantContains(t, fmt.Sprint(line["detail"]), "101")
 }
 
 func holdingUpgrade(release chan struct{}) *httptest.Server {

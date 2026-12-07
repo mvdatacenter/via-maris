@@ -403,6 +403,12 @@ func (p *webProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		e.client = h
 	}
+	if p.shuttingDown() {
+		e.host = normalizeHost(r.URL.Hostname())
+		p.finish(e, "failed", "shutdown", "the proxy is shutting down")
+		http.Error(w, "via-maris web-proxy: shutting down", http.StatusServiceUnavailable)
+		return
+	}
 	if r.Method == http.MethodConnect {
 		p.connect(w, r, e)
 		return
@@ -694,6 +700,9 @@ func (p *webProxy) plain(w http.ResponseWriter, r *http.Request, e *webEntry) {
 		ErrorLog:  log.New(io.Discard, "", 0),
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			failure = err
+			if cw.refusedAtShutdown {
+				return
+			}
 			http.Error(w, "via-maris web-proxy: could not reach "+e.host+": "+err.Error(), http.StatusBadGateway)
 		},
 	}
@@ -771,6 +780,7 @@ func (c *countingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		return nil, nil, errors.New("the proxy is shutting down")
 	}
 	c.upgraded = conn
+	c.status = http.StatusSwitchingProtocols
 	activity := &tunnelActivity{idle: c.p.idleTimeout}
 	activity.touch()
 	counted := &countingConn{Conn: &idleConn{conn, activity}, w: c}
