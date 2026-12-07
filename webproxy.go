@@ -145,8 +145,10 @@ var nonPublicRanges = func() []netip.Prefix {
 	var out []netip.Prefix
 	for _, s := range []string{
 		"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
-		"192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
-		"::/128", "::1/128", "::ffff:0:0/96", "64:ff9b::/96", "fc00::/7", "fe80::/10", "ff00::/8",
+		"192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24",
+		"203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
+		"::/128", "::1/128", "::ffff:0:0/96", "64:ff9b::/96", "64:ff9b:1::/48", "2001::/32",
+		"2001:db8::/32", "2002::/16", "fc00::/7", "fe80::/10", "ff00::/8",
 	} {
 		out = append(out, netip.MustParsePrefix(s))
 	}
@@ -349,7 +351,7 @@ func (p *webProxy) check(ctx context.Context, host, port, wantPort string) ([]ne
 	var addrs []netip.Addr
 	var errs []error
 	for _, network := range []string{"ip4", "ip6"} {
-		got, err := p.lookup(ctx, network, host)
+		got, err := p.lookup(ctx, network, host+".")
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -421,7 +423,7 @@ func (p *webProxy) connect(w http.ResponseWriter, r *http.Request, e *webEntry) 
 		return
 	}
 	defer client.Close()
-	if _, err := brw.WriteString("HTTP/1.1 200 Connection established\r\n\r\n"); err == nil {
+	if _, err = brw.WriteString("HTTP/1.1 200 Connection established\r\n\r\n"); err == nil {
 		err = brw.Flush()
 	}
 	if err != nil {
@@ -532,6 +534,13 @@ func (p *webProxy) plain(w http.ResponseWriter, r *http.Request, e *webEntry) {
 			http.Error(w, "via-maris web-proxy: could not reach "+e.host+": "+err.Error(), http.StatusBadGateway)
 		},
 	}
+	defer func() {
+		if v := recover(); v != nil {
+			e.up, e.down = body.n, cw.n
+			p.finish(e, "failed", "upstream_error", "the response was cut off after its headers")
+			panic(v)
+		}
+	}()
 	rp.ServeHTTP(cw, r.WithContext(context.WithValue(r.Context(), checkedAddrs{}, addrs)))
 	e.up, e.down = body.n, cw.n
 	if failure != nil {

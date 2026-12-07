@@ -201,7 +201,13 @@ func TestWebProxyExitsBeforeServing(t *testing.T) {
 func TestWebProxyAddressPolicy(t *testing.T) {
 	for addr, public := range map[string]bool{
 		"93.184.215.14":        true,
-		"203.0.113.10":         true,
+		"203.0.113.10":         false,
+		"198.18.0.1":           false,
+		"192.0.0.8":            false,
+		"2001:db8::1":          false,
+		"2001::1":              false,
+		"2002:a00:1::1":        false,
+		"64:ff9b:1::1":         false,
 		"2606:4700::6810:84e5": true,
 		"0.0.0.0":              false,
 		"0.1.2.3":              false,
@@ -297,16 +303,20 @@ func newWebProxyEnv(t *testing.T, tlsUpstream, httpUpstream *httptest.Server) *w
 	env := &webProxyEnv{log: newLineSink()}
 	env.proxy = newWebProxy(set, "packages come through via-maris", env.log)
 	answers := map[string][]string{
-		"served.example":   {"203.0.113.10"},
+		"served.example":   {"93.184.215.14"},
 		"private.example":  {"10.96.0.84"},
 		"loopback.example": {"::1"},
-		"mixed.example":    {"203.0.113.11", "127.0.0.1"},
+		"mixed.example":    {"93.184.215.15", "127.0.0.1"},
 		"cgnat.example":    {"100.64.1.1"},
 		"mapped.example":   {"::ffff:10.0.0.1"},
 		"nat64.example":    {"64:ff9b::a00:1"},
 		"pypi.org":         {"151.101.0.223"},
 	}
-	env.proxy.lookup = func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+	env.proxy.lookup = func(ctx context.Context, network, fqdn string) ([]netip.Addr, error) {
+		host, qualified := strings.CutSuffix(fqdn, ".")
+		if !qualified {
+			return nil, fmt.Errorf("lookup of %q without a trailing dot would try the search domains", fqdn)
+		}
 		env.mu.Lock()
 		env.looked = append(env.looked, host)
 		env.mu.Unlock()
@@ -326,7 +336,7 @@ func newWebProxyEnv(t *testing.T, tlsUpstream, httpUpstream *httptest.Server) *w
 		env.mu.Lock()
 		env.dialed = append(env.dialed, addr)
 		env.mu.Unlock()
-		target := map[string]*httptest.Server{"203.0.113.10:443": tlsUpstream, "203.0.113.10:80": httpUpstream}[addr]
+		target := map[string]*httptest.Server{"93.184.215.14:443": tlsUpstream, "93.184.215.14:80": httpUpstream}[addr]
 		if target == nil {
 			return nil, fmt.Errorf("test dialer: nothing at %s", addr)
 		}
@@ -510,8 +520,8 @@ func TestWebProxyServesConnectToTheCheckedAddress(t *testing.T) {
 	if up, down := line["bytes_up"].(float64), line["bytes_down"].(float64); up == 0 || down == 0 {
 		t.Errorf("bytes up %v, down %v; a served tunnel carries both ways", up, down)
 	}
-	if d := env.dials(); !slices.Equal(d, []string{"203.0.113.10:443"}) {
-		t.Errorf("dialed %q, want the checked address 203.0.113.10:443", d)
+	if d := env.dials(); !slices.Equal(d, []string{"93.184.215.14:443"}) {
+		t.Errorf("dialed %q, want the checked address 93.184.215.14:443", d)
 	}
 	wantContains(t, env.scrape(t), `via_maris_web_requests_total{verdict="served",reason="connect"} 1`+"\n")
 }
@@ -613,10 +623,37 @@ func TestWebProxyServesAnHTTPRead(t *testing.T) {
 	if down := line["bytes_down"].(float64); down != float64(len(body)) {
 		t.Errorf("bytes_down %v, want %d", down, len(body))
 	}
-	if d := env.dials(); !slices.Equal(d, []string{"203.0.113.10:80"}) {
-		t.Errorf("dialed %q, want the checked address 203.0.113.10:80", d)
+	if d := env.dials(); !slices.Equal(d, []string{"93.184.215.14:80"}) {
+		t.Errorf("dialed %q, want the checked address 93.184.215.14:80", d)
 	}
 	wantContains(t, env.scrape(t), `via_maris_web_requests_total{verdict="served",reason="http"} 1`+"\n")
+}
+
+func TestWebProxyLogsAnHTTPReadCutOffMidBody(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1000")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(strings.Repeat("x", 100)))
+		w.(http.Flusher).Flush()
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err == nil {
+			conn.Close()
+		}
+	}))
+	defer upstream.Close()
+	env := newWebProxyEnv(t, nil, upstream)
+	conn, err := net.Dial("tcp", env.server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	io.WriteString(conn, getReq("http://served.example/big"))
+	io.ReadAll(conn)
+	line := env.log.next(t)
+	if line["verdict"] != "failed" || line["reason"] != "upstream_error" || line["host"] != "served.example" {
+		t.Errorf("log line %v, want failed upstream_error for served.example", line)
+	}
+	wantContains(t, env.scrape(t), `via_maris_web_requests_total{verdict="failed",reason="upstream_error"} 1`+"\n")
 }
 
 func TestWebProxyRefusesWhatIsNotAProxyRequest(t *testing.T) {
