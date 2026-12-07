@@ -151,14 +151,14 @@ func TestWebProxyRefusesUnusableFiles(t *testing.T) {
 	}
 }
 
-// The subprocess half of TestWebProxyExitsBeforeServing: it runs the
-// subcommand as main does.
+// The subprocess half of TestWebProxyExitsBeforeServing: it runs main.
 func TestWebProxyMainHelper(t *testing.T) {
 	path := os.Getenv("VIA_MARIS_WEB_PROXY_HELPER")
 	if path == "" {
 		t.Skip("run by TestWebProxyExitsBeforeServing")
 	}
-	runSubcommand("web-proxy", func() error { return webProxyMain(path) })
+	os.Args = []string{"via-maris", "web-proxy", path}
+	main()
 	os.Exit(0)
 }
 

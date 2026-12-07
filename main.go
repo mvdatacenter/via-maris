@@ -369,12 +369,6 @@ func newUpstreamClient() *http.Client {
 	}}
 }
 
-func runSubcommand(name string, run func() error) {
-	if err := run(); err != nil {
-		log.Fatalf("%s: %v", name, err)
-	}
-}
-
 func main() {
 	client := newUpstreamClient()
 	if len(os.Args) == 3 && os.Args[1] == "recheck" {
@@ -402,7 +396,9 @@ func main() {
 		return
 	}
 	if len(os.Args) == 3 && os.Args[1] == "web-proxy" {
-		runSubcommand("web-proxy", func() error { return webProxyMain(os.Args[2]) })
+		if err := webProxyMain(os.Args[2]); err != nil {
+			log.Fatalf("web-proxy: %v", err)
+		}
 		return
 	}
 	if len(os.Args) != 2 {
