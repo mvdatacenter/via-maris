@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -109,6 +110,7 @@ func newClampRun(cfg *DependabotClampConfig, client *http.Client) (*clampRun, er
 			upstream: cfg.Upstream,
 			client:   client,
 			cache:    map[string]*npmVerdictsResponse{},
+			statuses: map[string]map[string]npmVersionStatus{},
 		},
 	}, nil
 }
@@ -125,17 +127,27 @@ func clampDependabotMain(cfgPath string, client *http.Client) error {
 	return run.run(context.Background())
 }
 
+const verdictPrefetchConcurrency = 8
+
+type npmVersionStatus struct {
+	Served bool   `json:"served"`
+	Reason string `json:"reason,omitempty"`
+}
+
+type npmVerdictsStatusResponse struct {
+	Versions map[string]npmVersionStatus `json:"versions"`
+}
+
 type verdictClient struct {
 	gateway  string
 	upstream string
 	client   *http.Client
+	mu       sync.Mutex
 	cache    map[string]*npmVerdictsResponse
+	statuses map[string]map[string]npmVersionStatus
 }
 
-func (vc *verdictClient) get(ctx context.Context, pkg string) (*npmVerdictsResponse, error) {
-	if cached, ok := vc.cache[pkg]; ok {
-		return cached, nil
-	}
+func (vc *verdictClient) fetchBody(ctx context.Context, pkg string) ([]byte, error) {
 	u := vc.gateway + "/verdicts/" + vc.upstream + "/" + url.PathEscape(pkg)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -155,12 +167,131 @@ func (vc *verdictClient) get(ctx context.Context, pkg string) (*npmVerdictsRespo
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("verdicts %s: %s %s", pkg, resp.Status, strings.TrimSpace(string(body[:min(len(body), 512)])))
 	}
+	return body, nil
+}
+
+func (vc *verdictClient) get(ctx context.Context, pkg string) (*npmVerdictsResponse, error) {
+	vc.mu.Lock()
+	cached, ok := vc.cache[pkg]
+	vc.mu.Unlock()
+	if ok {
+		return cached, nil
+	}
+	body, err := vc.fetchBody(ctx, pkg)
+	if err != nil {
+		return nil, err
+	}
 	var out npmVerdictsResponse
 	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, fmt.Errorf("verdicts %s: %w", pkg, err)
 	}
+	vc.mu.Lock()
+	if vc.cache == nil {
+		vc.cache = map[string]*npmVerdictsResponse{}
+	}
 	vc.cache[pkg] = &out
+	vc.mu.Unlock()
 	return &out, nil
+}
+
+func (vc *verdictClient) status(ctx context.Context, pkg string) (map[string]npmVersionStatus, error) {
+	vc.mu.Lock()
+	if st, ok := vc.statuses[pkg]; ok {
+		vc.mu.Unlock()
+		return st, nil
+	}
+	if full, ok := vc.cache[pkg]; ok {
+		st := make(map[string]npmVersionStatus, len(full.Versions))
+		for v, vd := range full.Versions {
+			st[v] = npmVersionStatus{Served: vd.Served, Reason: vd.Reason}
+		}
+		if vc.statuses == nil {
+			vc.statuses = map[string]map[string]npmVersionStatus{}
+		}
+		vc.statuses[pkg] = st
+		vc.mu.Unlock()
+		return st, nil
+	}
+	vc.mu.Unlock()
+
+	body, err := vc.fetchBody(ctx, pkg)
+	if err != nil {
+		return nil, err
+	}
+	var out npmVerdictsStatusResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("verdicts %s: %w", pkg, err)
+	}
+	vc.mu.Lock()
+	if vc.statuses == nil {
+		vc.statuses = map[string]map[string]npmVersionStatus{}
+	}
+	vc.statuses[pkg] = out.Versions
+	vc.mu.Unlock()
+	return out.Versions, nil
+}
+
+func (vc *verdictClient) prefetchStatus(ctx context.Context, pkgs []string) error {
+	seen := make(map[string]struct{}, len(pkgs))
+	var missing []string
+	vc.mu.Lock()
+	for _, pkg := range pkgs {
+		if pkg == "" {
+			continue
+		}
+		if _, dup := seen[pkg]; dup {
+			continue
+		}
+		seen[pkg] = struct{}{}
+		_, hasStatus := vc.statuses[pkg]
+		_, hasFull := vc.cache[pkg]
+		if !hasStatus && !hasFull {
+			missing = append(missing, pkg)
+		}
+	}
+	vc.mu.Unlock()
+	if len(missing) == 0 {
+		return nil
+	}
+	sort.Strings(missing)
+	workers := min(verdictPrefetchConcurrency, len(missing))
+	pctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	jobs := make(chan string, len(missing))
+	for _, pkg := range missing {
+		jobs <- pkg
+	}
+	close(jobs)
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for pkg := range jobs {
+				if pctx.Err() != nil {
+					return
+				}
+				if _, err := vc.status(pctx, pkg); err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = err
+						cancel()
+					}
+					errMu.Unlock()
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }
 
 type clampStats struct {
@@ -769,19 +900,40 @@ func (m *packageManifest) directSelectors() map[string]bool {
 	return out
 }
 
+func splitNPMSelector(sel string) (name, rng string, ok bool) {
+	if len(sel) < 2 {
+		return "", "", false
+	}
+	rel := strings.Index(sel[1:], "@")
+	if rel < 0 {
+		return "", "", false
+	}
+	idx := rel + 1
+	name, rng = sel[:idx], sel[idx+1:]
+	if name[0] == '@' && !strings.Contains(name, "/") {
+		return "", "", false
+	}
+	return name, rng, true
+}
+
 func parseNPMSelector(sel string) (pkg, rng string, registry bool, ok bool) {
-	idx := strings.LastIndex(sel, "@")
-	if idx <= 0 {
+	pkg, rng, ok = splitNPMSelector(sel)
+	if !ok {
 		return "", "", false, false
 	}
-	pkg, rng = sel[:idx], sel[idx+1:]
 	if strings.HasPrefix(rng, "npm:") {
 		spec := strings.TrimPrefix(rng, "npm:")
-		aIdx := strings.LastIndex(spec, "@")
-		if aIdx <= 0 {
-			return spec, "*", true, true
+		if spec == "" {
+			return "", "", false, false
 		}
-		pkg, rng = spec[:aIdx], spec[aIdx+1:]
+		if target, targetRng, hasRange := splitNPMSelector(spec); hasRange {
+			pkg, rng = target, targetRng
+		} else {
+			if strings.Contains(spec[1:], "@") || (spec[0] == '@' && !strings.Contains(spec, "/")) {
+				return "", "", false, false
+			}
+			pkg, rng = spec, "*"
+		}
 	}
 	for _, pfx := range []string{"git+", "git://", "http://", "https://", "file:", "link:", "workspace:", "patch:", "github:"} {
 		if strings.HasPrefix(rng, pfx) {
@@ -1048,12 +1200,13 @@ func formatYarnDepKey(k string) string {
 
 func serializeYarnLock(header []string, entries []*yarnEntry) string {
 	type mergeKey struct {
-		pkg, version, resolved, integrity string
+		alias, pkg, version, resolved, integrity string
 	}
 	merged := map[mergeKey]*yarnEntry{}
 	for _, e := range entries {
+		alias, _, _ := splitNPMSelector(e.selectors[0])
 		pkg, _, _, _ := parseNPMSelector(e.selectors[0])
-		k := mergeKey{pkg: pkg, version: e.version, resolved: e.resolved, integrity: e.integrity}
+		k := mergeKey{alias: alias, pkg: pkg, version: e.version, resolved: e.resolved, integrity: e.integrity}
 		ex, ok := merged[k]
 		if !ok {
 			cp := &yarnEntry{
@@ -1160,18 +1313,28 @@ func clampYarnLock(ctx context.Context, vc *verdictClient, pkgJSONText, baseLock
 		reason  string
 	}
 	// See docs/configuration.md, "Clamping Dependabot lockfiles", step 4.
+	sortedHeadSels := sortedMapKeys(headBySel)
+	var prefetchPkgs []string
+	for _, s := range sortedHeadSels {
+		if pkg, _, reg, ok := parseNPMSelector(s); ok && reg {
+			prefetchPkgs = append(prefetchPkgs, pkg)
+		}
+	}
+	if err := vc.prefetchStatus(ctx, prefetchPkgs); err != nil {
+		return "", false, nil, nil, err
+	}
 	heldSels := map[string]refusalInfo{}
-	for _, s := range sortedMapKeys(headBySel) {
+	for _, s := range sortedHeadSels {
 		pkg, _, reg, ok := parseNPMSelector(s)
 		if !ok || !reg {
 			continue
 		}
 		he := headBySel[s]
-		doc, err := vc.get(ctx, pkg)
+		vers, err := vc.status(ctx, pkg)
 		if err != nil {
 			return "", false, nil, nil, err
 		}
-		vd, exists := doc.Versions[he.version]
+		vd, exists := vers[he.version]
 		if !exists {
 			heldSels[s] = refusalInfo{version: he.version, reason: "version not listed in upstream packument"}
 			continue
@@ -1493,6 +1656,26 @@ func clampPackageLock(ctx context.Context, vc *verdictClient, pkgJSONText, baseL
 	}
 	sort.Strings(paths)
 
+	var prefetchPkgs []string
+	for _, p := range paths {
+		m, ok := headPkgs[p].(map[string]any)
+		if !ok {
+			continue
+		}
+		if link, _ := m["link"].(bool); link {
+			continue
+		}
+		if ver, _ := m["version"].(string); ver == "" {
+			continue
+		}
+		if _, realName := pkgNameForLockPath(p, m); realName != "" {
+			prefetchPkgs = append(prefetchPkgs, realName)
+		}
+	}
+	if err := vc.prefetchStatus(ctx, prefetchPkgs); err != nil {
+		return "", false, nil, nil, err
+	}
+
 	var held []heldLockEntry
 	for _, p := range paths {
 		m, ok := headPkgs[p].(map[string]any)
@@ -1511,11 +1694,11 @@ func clampPackageLock(ctx context.Context, vc *verdictClient, pkgJSONText, baseL
 		if realName == "" {
 			continue
 		}
-		doc, err := vc.get(ctx, realName)
+		vers, err := vc.status(ctx, realName)
 		if err != nil {
 			return "", false, nil, nil, err
 		}
-		vd, exists := doc.Versions[ver]
+		vd, exists := vers[ver]
 		if !exists {
 			held = append(held, heldLockEntry{path: p, aliasName: aliasName, realName: realName, version: ver, reason: "version not listed in upstream packument"})
 			continue

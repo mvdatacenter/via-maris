@@ -1731,3 +1731,226 @@ func TestClampDependabotRelocksHeldEntryInheritedFromBase(t *testing.T) {
 		wantContains(t, c[0].Body, "<!-- via-maris-clamp: head=head-52 -->", "direct dependency @hapi/pez@6.1.3", "release-age hold until ")
 	})
 }
+
+func TestParseNPMSelector(t *testing.T) {
+	cases := []struct {
+		sel     string
+		wantPkg string
+		wantRng string
+		wantReg bool
+		wantOK  bool
+	}{
+		{"lodash@^4.17.21", "lodash", "^4.17.21", true, true},
+		{"@hapi/hapi@^21.4.11", "@hapi/hapi", "^21.4.11", true, true},
+		{"string-width-cjs@npm:string-width@^4.2.0", "string-width", "^4.2.0", true, true},
+		{"@jest/react-is-18@npm:react-is@^18.3.1", "react-is", "^18.3.1", true, true},
+		{"@jest/foo@npm:@scope/bar@^1.0.0", "@scope/bar", "^1.0.0", true, true},
+		{"foo@npm:@scope/bar", "@scope/bar", "*", true, true},
+		{"foo@npm:bar", "bar", "*", true, true},
+		{"foo@git+https://user@github.com/org/repo.git", "foo", "git+https://user@github.com/org/repo.git", false, true},
+		{"", "", "", false, false},
+		{"@", "", "", false, false},
+		{"foo", "", "", false, false},
+		{"@scope/pkg", "", "", false, false},
+		{"foo@npm:@badscope", "", "", false, false},
+		{"foo@npm:@badscope@1.0.0", "", "", false, false},
+	}
+	for _, tc := range cases {
+		pkg, rng, reg, ok := parseNPMSelector(tc.sel)
+		if pkg != tc.wantPkg || rng != tc.wantRng || reg != tc.wantReg || ok != tc.wantOK {
+			t.Errorf("parseNPMSelector(%q) = (%q, %q, %v, %v), want (%q, %q, %v, %v)",
+				tc.sel, pkg, rng, reg, ok, tc.wantPkg, tc.wantRng, tc.wantReg, tc.wantOK)
+		}
+	}
+}
+
+func TestClampDependabotYarnLockNPMAlias(t *testing.T) {
+	env := newClampTestEnv(t, 20)
+
+	toolOld := env.reg.add(t, "app-tool", "1.0.0", 60*day, map[string]string{
+		"held-dep":            "^1.0.0",
+		"@alias/react-is-18":  "npm:react-is@^18.3.1",
+		"string-width-cjs":    "npm:string-width@^4.2.0",
+		"string-width":        "^4.2.0",
+		"@alias/scoped-entry": "npm:@scope/lib@^2.0.0",
+	})
+	toolNew := env.reg.add(t, "app-tool", "2.0.0", 35*day, map[string]string{
+		"held-dep":            "^1.0.0",
+		"@alias/react-is-18":  "npm:react-is@^18.3.1",
+		"string-width-cjs":    "npm:string-width@^4.2.0",
+		"string-width":        "^4.2.0",
+		"@alias/scoped-entry": "npm:@scope/lib@^2.0.0",
+	})
+	heldOld := env.reg.add(t, "held-dep", "1.0.0", 50*day, nil)
+	heldNew := env.reg.add(t, "held-dep", "1.0.2", 2*day, nil)
+	reactIs := env.reg.add(t, "react-is", "18.3.1", 50*day, nil)
+	strWidth := env.reg.add(t, "string-width", "4.2.3", 50*day, nil)
+	scopeOld := env.reg.add(t, "@scope/lib", "2.0.0", 50*day, nil)
+	scopeHeld := env.reg.add(t, "@scope/lib", "2.0.2", 1*day, nil)
+
+	pkgJSON := `{"name":"app","version":"1.0.0","dependencies":{"app-tool":"^2.0.0"}}` + "\n"
+	mkLock := func(toolVer string, tool *richNPMVersion, depVer string, dep *richNPMVersion, scopeVer string, scope *richNPMVersion) string {
+		return fmt.Sprintf(`# yarn lockfile v1
+
+"@alias/react-is-18@npm:react-is@^18.3.1":
+  version "18.3.1"
+  resolved "https://registry.yarnpkg.com/react-is/-/react-is-18.3.1.tgz#%s"
+  integrity %s
+
+"@alias/scoped-entry@npm:@scope/lib@^2.0.0":
+  version "%s"
+  resolved "https://registry.yarnpkg.com/@scope/lib/-/lib-%s.tgz#%s"
+  integrity %s
+
+app-tool@^%s:
+  version "%s"
+  resolved "https://registry.yarnpkg.com/app-tool/-/app-tool-%s.tgz#%s"
+  integrity %s
+  dependencies:
+    "@alias/react-is-18" "npm:react-is@^18.3.1"
+    "@alias/scoped-entry" "npm:@scope/lib@^2.0.0"
+    held-dep "^1.0.0"
+    string-width "^4.2.0"
+    string-width-cjs "npm:string-width@^4.2.0"
+
+held-dep@^1.0.0:
+  version "%s"
+  resolved "https://registry.yarnpkg.com/held-dep/-/held-dep-%s.tgz#%s"
+  integrity %s
+
+"string-width-cjs@npm:string-width@^4.2.0":
+  version "4.2.3"
+  resolved "https://registry.yarnpkg.com/string-width/-/string-width-4.2.3.tgz#%s"
+  integrity %s
+
+string-width@^4.2.0:
+  version "4.2.3"
+  resolved "https://registry.yarnpkg.com/string-width/-/string-width-4.2.3.tgz#%s"
+  integrity %s
+`, reactIs.shasum, reactIs.integrity,
+			scopeVer, scopeVer, scope.shasum, scope.integrity,
+			toolVer, toolVer, toolVer, tool.shasum, tool.integrity,
+			depVer, depVer, dep.shasum, dep.integrity,
+			strWidth.shasum, strWidth.integrity,
+			strWidth.shasum, strWidth.integrity)
+	}
+
+	baseLock := mkLock("1.0.0", toolOld, "1.0.0", heldOld, "2.0.0", scopeOld)
+	headLock := mkLock("2.0.0", toolNew, "1.0.2", heldNew, "2.0.2", scopeHeld)
+
+	env.gh.repos = []map[string]any{repo("mvdatacenter/app", false)}
+	env.gh.prs["mvdatacenter/app"] = []pullRequest{
+		makePR(80, "dependabot[bot]", "mvdatacenter/app", "mvdatacenter/app", "dependabot/npm_and_yarn/app-tool-2.0.0", "head-80", "base-80"),
+	}
+	env.gh.prFiles["mvdatacenter/app#80"] = []pullFile{
+		{Filename: "package.json", Status: "modified"},
+		{Filename: "yarn.lock", Status: "modified"},
+	}
+	env.gh.files["mvdatacenter/app@head-80:package.json"] = pkgJSON
+	env.gh.files["mvdatacenter/app@head-80:yarn.lock"] = headLock
+	env.gh.files["mvdatacenter/app@base-80:yarn.lock"] = baseLock
+
+	if err := env.run.run(context.Background()); err != nil {
+		t.Fatalf("clamp pass failed on npm: alias selectors: %v", err)
+	}
+	if len(env.gh.refUpdates) != 1 {
+		t.Fatalf("refUpdates = %d, want 1 (comments: %v)", len(env.gh.refUpdates), env.gh.comments["mvdatacenter/app#80"])
+	}
+	clampedLock := env.gh.refUpdates[0].Files["yarn.lock"]
+	after := fetchYarnLockTarballs(t, env.gw, clampedLock)
+	for _, want := range []string{"app-tool@2.0.0", "held-dep@1.0.0", "react-is@18.3.1", "string-width@4.2.3", "@scope/lib@2.0.0"} {
+		if after[want] != http.StatusOK {
+			t.Errorf("tarball %s status = %d, want 200 (all: %v)", want, after[want], after)
+		}
+	}
+	if strings.Contains(clampedLock, `"string-width-cjs@npm:string-width@^4.2.0", string-width@^4.2.0`) {
+		t.Errorf("serializeYarnLock merged alias selector with non-alias selector:\n%s", clampedLock)
+	}
+	wantContains(t, clampedLock,
+		`"@alias/react-is-18@npm:react-is@^18.3.1":`,
+		`"@alias/scoped-entry@npm:@scope/lib@^2.0.0":`,
+		`"string-width-cjs@npm:string-width@^4.2.0":`,
+		`string-width@^4.2.0:`,
+	)
+}
+
+func TestVerdictClientPrefetchStatus(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		inFlight   int
+		maxSeen    int
+		gateClosed bool
+		calls      = map[string]int{}
+	)
+	gate := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pkg := strings.TrimPrefix(r.URL.Path, "/verdicts/npm/")
+		mu.Lock()
+		calls[pkg]++
+		inFlight++
+		if inFlight > maxSeen {
+			maxSeen = inFlight
+		}
+		if inFlight >= 4 && !gateClosed {
+			gateClosed = true
+			close(gate)
+		}
+		mu.Unlock()
+		select {
+		case <-gate:
+		case <-time.After(2 * time.Second):
+		}
+		mu.Lock()
+		inFlight--
+		mu.Unlock()
+		if pkg == "missing-pkg" {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"name":%q,"upstream":"npm","versions":{"1.0.0":{"served":true,"dependencies":{"a":"^1.0.0"}}}}`, pkg)
+	}))
+	defer srv.Close()
+
+	vc := &verdictClient{
+		gateway:  srv.URL,
+		upstream: "npm",
+		client:   srv.Client(),
+		cache:    map[string]*npmVerdictsResponse{},
+		statuses: map[string]map[string]npmVersionStatus{},
+	}
+	pkgs := make([]string, 0, 16)
+	for i := range 12 {
+		name := fmt.Sprintf("pkg-%02d", i)
+		pkgs = append(pkgs, name, name)
+	}
+	if err := vc.prefetchStatus(context.Background(), pkgs); err != nil {
+		t.Fatalf("prefetchStatus failed: %v", err)
+	}
+	if maxSeen < 2 || maxSeen > verdictPrefetchConcurrency {
+		t.Errorf("max concurrent verdict fetches = %d, want in [2, %d]", maxSeen, verdictPrefetchConcurrency)
+	}
+	if len(vc.statuses) != 12 || len(vc.cache) != 0 {
+		t.Errorf("statuses=%d fullCache=%d, want 12 and 0", len(vc.statuses), len(vc.cache))
+	}
+	for i := range 12 {
+		name := fmt.Sprintf("pkg-%02d", i)
+		if calls[name] != 1 {
+			t.Errorf("calls[%s] = %d, want 1", name, calls[name])
+		}
+	}
+	if err := vc.prefetchStatus(context.Background(), pkgs); err != nil {
+		t.Fatalf("cached prefetchStatus failed: %v", err)
+	}
+	if calls["pkg-00"] != 1 {
+		t.Errorf("cached prefetch re-fetched pkg-00: calls=%d", calls["pkg-00"])
+	}
+	if err := vc.prefetchStatus(context.Background(), []string{"missing-pkg"}); err == nil || !strings.Contains(err.Error(), "404") {
+		t.Errorf("prefetchStatus(missing-pkg) = %v, want 404 error", err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := vc.prefetchStatus(canceledCtx, []string{"uncached-pkg"}); err != context.Canceled {
+		t.Errorf("prefetchStatus(canceledCtx) = %v, want context.Canceled", err)
+	}
+}
