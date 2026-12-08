@@ -203,3 +203,22 @@ func TestClampDependabotNamesBaseBranchTooLargeToList(t *testing.T) {
 	}
 	wantContains(t, err.Error(), "mvdatacenter/app@main (GitHub truncated the recursive file listing)")
 }
+
+func TestClampDependabotReusesRelockBranchLeftByClosedPullRequest(t *testing.T) {
+	env := newClampTestEnv(t, 20)
+	heldTransitiveYarnBase(t, env)
+	env.gh.branches["mvdatacenter/app:"+baseClampBranch("main")] = "stale-relock"
+
+	if err := env.run.run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(env.gh.refUpdates) != 1 || !env.gh.refUpdates[0].Force || env.gh.refUpdates[0].Ref != baseClampBranch("main") {
+		t.Fatalf("ref updates = %+v, want the leftover branch forced onto the new relock", env.gh.refUpdates)
+	}
+	if got := env.gh.branches["mvdatacenter/app:"+baseClampBranch("main")]; got != env.gh.refUpdates[0].SHA {
+		t.Errorf("relock branch at %s, want %s", got, env.gh.refUpdates[0].SHA)
+	}
+	if len(env.gh.createdPRs) != 1 || env.gh.createdPRs[0]["base"] != "main" {
+		t.Errorf("created pull requests = %v, want one into main", env.gh.createdPRs)
+	}
+}
