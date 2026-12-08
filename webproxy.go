@@ -129,6 +129,15 @@ func loadRefusedSet(gatewayPath, unfrontedPath string) (map[string]string, error
 					return nil, err
 				}
 			}
+			if b.Maven.Files != "" {
+				if files := upstreamIn(&gw, b.Maven.Files); files != nil {
+					for _, f := range files.Pinned {
+						if f.AllowWebProxy {
+							return nil, fmt.Errorf("%s: byName.maven: file %s sets allowWebProxy, which conflicts with serving its host by name", gatewayPath, f.Name)
+						}
+					}
+				}
+			}
 		}
 	}
 

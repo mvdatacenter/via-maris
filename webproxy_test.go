@@ -192,6 +192,22 @@ func TestWebProxyPinnedAllowWebProxy(t *testing.T) {
 	if _, err := loadRefusedSet(writeFile(t, dir, "bad.json", bad), unfronted); err == nil {
 		t.Error("loadRefusedSet accepted hostless URL on allowWebProxy pinned file")
 	}
+
+	mavenConflict := `{
+  "upstreams": [
+    {"name": "gradle", "ecosystem": "files", "held": "/var/lib/via-maris/held", "pinned": [
+      {"name": "gradle.zip", "url": "https://services.gradle.org/distributions/gradle.zip", "sha256": "0000000000000000000000000000000000000000000000000000000000000000", "allowWebProxy": true}
+    ]}
+  ],
+  "byName": {
+    "maven": {"files": "gradle"}
+  }
+}`
+	if _, err := loadRefusedSet(writeFile(t, dir, "maven-conflict.json", mavenConflict), unfronted); err == nil {
+		t.Error("loadRefusedSet accepted allowWebProxy on a byName.maven.files entry")
+	} else {
+		wantContains(t, err.Error(), "sets allowWebProxy, which conflicts with serving its host by name")
+	}
 }
 
 func TestWebProxyRefusesUnusableFiles(t *testing.T) {
