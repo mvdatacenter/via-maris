@@ -297,6 +297,7 @@ func (vc *verdictClient) prefetchStatus(ctx context.Context, pkgs []string) erro
 
 type clampStats struct {
 	scanned   int
+	relocked  int
 	committed int
 	commented int
 	reset     int
@@ -318,7 +319,7 @@ func (r *clampRun) run(ctx context.Context) error {
 	sort.Slice(repos, func(i, j int) bool { return repos[i].FullName < repos[j].FullName })
 
 	var stats clampStats
-	var stuck []string
+	var stuck, unrelocked, unchecked []string
 	writes := 0
 	for _, repo := range repos {
 		if writes >= r.cfg.MaxWritesPerPass {
@@ -330,6 +331,25 @@ func (r *clampRun) run(ctx context.Context) error {
 			return err
 		}
 		sort.Slice(prs, func(i, j int) bool { return prs[i].Number < prs[j].Number })
+		for _, branch := range clampBaseBranches(repo, prs) {
+			if writes >= r.cfg.MaxWritesPerPass {
+				break
+			}
+			res, err := r.clampBaseBranch(ctx, repo.FullName, branch, prs)
+			if err != nil {
+				return err
+			}
+			if res.wrote {
+				writes++
+				stats.relocked++
+			}
+			if res.unrelocked != "" {
+				unrelocked = append(unrelocked, res.unrelocked)
+			}
+			if res.unchecked != "" {
+				unchecked = append(unchecked, res.unchecked)
+			}
+		}
 		for _, pr := range prs {
 			if writes >= r.cfg.MaxWritesPerPass {
 				log.Printf("clamp-dependabot: reached maxWritesPerPass (%d), stopping pass", r.cfg.MaxWritesPerPass)
@@ -376,11 +396,23 @@ func (r *clampRun) run(ctx context.Context) error {
 			}
 		}
 	}
-	log.Printf("clamp-dependabot: scanned %d pull requests, committed %d, commented %d, reset %d, merged %d, skipped %d",
-		stats.scanned, stats.committed, stats.commented, stats.reset, stats.merged, stats.skipped)
+	log.Printf("clamp-dependabot: relocked %d base branches; scanned %d pull requests, committed %d, commented %d, reset %d, merged %d, skipped %d",
+		stats.relocked, stats.scanned, stats.committed, stats.commented, stats.reset, stats.merged, stats.skipped)
+	var failures []string
 	if len(stuck) > 0 {
-		return fmt.Errorf("Dependabot has not rebased %d conflicting pull request(s) carrying only its own commits within %dh: %s",
-			len(stuck), r.cfg.RebaseWaitHours, strings.Join(stuck, ", "))
+		failures = append(failures, fmt.Sprintf("Dependabot has not rebased %d conflicting pull request(s) carrying only its own commits within %dh: %s",
+			len(stuck), r.cfg.RebaseWaitHours, strings.Join(stuck, ", ")))
+	}
+	if len(unrelocked) > 0 {
+		failures = append(failures, fmt.Sprintf("%d base branch(es) lock held versions no served release replaces: %s",
+			len(unrelocked), strings.Join(unrelocked, ", ")))
+	}
+	if len(unchecked) > 0 {
+		failures = append(failures, fmt.Sprintf("%d base branch(es) went unchecked, because their lockfiles could not be listed: %s",
+			len(unchecked), strings.Join(unchecked, ", ")))
+	}
+	if len(failures) > 0 {
+		return errors.New(strings.Join(failures, "; "))
 	}
 	return nil
 }

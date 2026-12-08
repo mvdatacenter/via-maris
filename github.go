@@ -21,6 +21,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -643,4 +644,106 @@ func (a *githubApp) updateRef(ctx context.Context, fullName, ref, sha string, fo
 		return fmt.Errorf("%s: updating ref %s: %s %s", fullName, ref, rresp.Status, strings.TrimSpace(string(b)))
 	}
 	return nil
+}
+
+var (
+	errRefExists     = errors.New("branch ref already exists")
+	errTreeTruncated = errors.New("GitHub truncated the recursive file listing")
+)
+
+func (a *githubApp) branchTip(ctx context.Context, fullName, branch string) (string, error) {
+	resp, err := a.do(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/git/ref/heads/%s", a.api, fullName, escapeGitHubPath(branch)), "token "+a.token, nil)
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusConflict {
+		resp.Body.Close()
+		return "", os.ErrNotExist
+	}
+	var ref struct {
+		Object struct {
+			SHA string `json:"sha"`
+		} `json:"object"`
+	}
+	if err := readGitHubJSON(resp, http.StatusOK, fmt.Sprintf("%s: reading branch %s", fullName, branch), &ref); err != nil {
+		return "", err
+	}
+	if ref.Object.SHA == "" {
+		return "", fmt.Errorf("%s: reading branch %s: no sha", fullName, branch)
+	}
+	return ref.Object.SHA, nil
+}
+
+func (a *githubApp) npmLockfilePaths(ctx context.Context, fullName, sha string) ([]string, error) {
+	resp, err := a.do(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/git/trees/%s?recursive=1", a.api, fullName, neturl.PathEscape(sha)), "token "+a.token, nil)
+	if err != nil {
+		return nil, err
+	}
+	var tree struct {
+		SHA  string `json:"sha"`
+		Tree []struct {
+			Path string `json:"path"`
+			Type string `json:"type"`
+		} `json:"tree"`
+		Truncated bool `json:"truncated"`
+	}
+	if err := readGitHubJSON(resp, http.StatusOK, fmt.Sprintf("%s: listing tree %s", fullName, sha), &tree); err != nil {
+		return nil, err
+	}
+	if tree.Truncated {
+		return nil, errTreeTruncated
+	}
+	if tree.SHA == "" || tree.Tree == nil {
+		return nil, fmt.Errorf("%s: listing tree %s: the response carries no sha or tree", fullName, sha)
+	}
+	var out []string
+	for _, e := range tree.Tree {
+		if e.Path == "" || e.Type == "" {
+			return nil, fmt.Errorf("%s: listing tree %s: an entry carries no path or type", fullName, sha)
+		}
+		if e.Type != "blob" || slices.Contains(strings.Split(e.Path, "/"), "node_modules") {
+			continue
+		}
+		if base := path.Base(e.Path); base == "yarn.lock" || base == "package-lock.json" {
+			out = append(out, e.Path)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func (a *githubApp) createBranch(ctx context.Context, fullName, branch, sha string) error {
+	payload, err := json.Marshal(map[string]string{"ref": "refs/heads/" + branch, "sha": sha})
+	if err != nil {
+		return err
+	}
+	resp, err := a.do(ctx, http.MethodPost, fmt.Sprintf("%s/repos/%s/git/refs", a.api, fullName), "token "+a.token, payload)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnprocessableEntity {
+		return errRefExists
+	}
+	if resp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("%s: creating branch %s: %s %s", fullName, branch, resp.Status, strings.TrimSpace(string(b)))
+	}
+	return nil
+}
+
+func (a *githubApp) createPullRequest(ctx context.Context, fullName, head, base, title, body string) (pullRequest, error) {
+	payload, err := json.Marshal(map[string]string{"head": head, "base": base, "title": title, "body": body})
+	if err != nil {
+		return pullRequest{}, err
+	}
+	resp, err := a.do(ctx, http.MethodPost, fmt.Sprintf("%s/repos/%s/pulls", a.api, fullName), "token "+a.token, payload)
+	if err != nil {
+		return pullRequest{}, err
+	}
+	var pr pullRequest
+	if err := readGitHubJSON(resp, http.StatusCreated, fmt.Sprintf("%s: opening a pull request from %s into %s", fullName, head, base), &pr); err != nil {
+		return pullRequest{}, err
+	}
+	return pr, nil
 }

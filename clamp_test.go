@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -342,26 +343,31 @@ func TestNPMVerdictsEndpoint(t *testing.T) {
 }
 
 type mockClampGitHub struct {
-	mu               sync.Mutex
-	key              *rsa.PublicKey
-	askedPermissions string
-	repos            []map[string]any
-	prs              map[string][]pullRequest
-	prFiles          map[string][]pullFile
-	prCommits        map[string][]pullCommit
-	mergeable        map[string]*bool
-	files            map[string]string
-	commits          map[string]string
-	trees            map[string]map[string]string
-	blobs            map[string]string
-	comments         map[string][]issueComment
-	compare          map[string][2]string
-	events           map[string][]issueEvent
-	refUpdates       []mockRefUpdate
-	rejectNextRef422 bool
-	headMovedTo      string
-	failNextPRs500   bool
-	seq              int
+	mu                  sync.Mutex
+	key                 *rsa.PublicKey
+	askedPermissions    string
+	repos               []map[string]any
+	prs                 map[string][]pullRequest
+	prFiles             map[string][]pullFile
+	prCommits           map[string][]pullCommit
+	mergeable           map[string]*bool
+	files               map[string]string
+	commits             map[string]string
+	trees               map[string]map[string]string
+	blobs               map[string]string
+	comments            map[string][]issueComment
+	compare             map[string][2]string
+	events              map[string][]issueEvent
+	refUpdates          []mockRefUpdate
+	rejectNextRef422    bool
+	headMovedTo         string
+	failNextPRs500      bool
+	seq                 int
+	branches            map[string]string
+	parents             map[string][]string
+	createdPRs          []map[string]string
+	truncateTrees       bool
+	treesWithoutEntries bool
 }
 
 type mockRefUpdate struct {
@@ -390,6 +396,8 @@ func newMockClampGitHub(t *testing.T, key *rsa.PublicKey) (*mockClampGitHub, *ht
 		comments:  map[string][]issueComment{},
 		compare:   map[string][2]string{},
 		events:    map[string][]issueEvent{},
+		branches:  map[string]string{},
+		parents:   map[string][]string{},
 	}
 	ghVerifier := &fakeGitHub{t: t, key: key}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -472,6 +480,19 @@ func newMockClampGitHub(t *testing.T, key *rsa.PublicKey) (*mockClampGitHub, *ht
 			cmp, ok := m.compare[repoName]
 			if !ok {
 				cmp = [2]string{"base-tip", "merge-base"}
+				baseRef, headRef, _ := strings.Cut(strings.TrimPrefix(r.URL.EscapedPath(), "/repos/"+repoName+"/compare/"), "...")
+				baseRef, _ = url.PathUnescape(baseRef)
+				headRef, _ = url.PathUnescape(headRef)
+				if tip, ok := m.branches[repoName+":"+baseRef]; ok {
+					cmp = [2]string{tip, "unrelated"}
+					head, ok := m.branches[repoName+":"+headRef]
+					if !ok {
+						head = headRef
+					}
+					if slices.Contains(m.parents[head], tip) {
+						cmp[1] = tip
+					}
+				}
 			}
 			json.NewEncoder(w).Encode(map[string]any{"base_commit": map[string]string{"sha": cmp[0]}, "merge_base_commit": map[string]string{"sha": cmp[1]}})
 		case r.Method == http.MethodGet && strings.HasPrefix(sub, "issues/") && strings.HasSuffix(sub, "/events"):
@@ -551,6 +572,7 @@ func newMockClampGitHub(t *testing.T, key *rsa.PublicKey) (*mockClampGitHub, *ht
 			m.seq++
 			sha := fmt.Sprintf("commit-%d", m.seq)
 			m.commits[sha] = req.Tree
+			m.parents[sha] = req.Parents
 			parent, treeFrom := "", ""
 			if len(req.Parents) > 0 {
 				parent = req.Parents[0]
@@ -575,6 +597,55 @@ func newMockClampGitHub(t *testing.T, key *rsa.PublicKey) (*mockClampGitHub, *ht
 			})
 			w.WriteHeader(http.StatusCreated)
 			json.NewEncoder(w).Encode(map[string]string{"sha": sha})
+		case r.Method == http.MethodGet && strings.HasPrefix(sub, "git/ref/heads/"):
+			ref, _ := url.PathUnescape(strings.TrimPrefix(sub, "git/ref/heads/"))
+			sha, ok := m.branches[repoName+":"+ref]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{"ref": "refs/heads/" + ref, "object": map[string]string{"sha": sha}})
+		case r.Method == http.MethodGet && strings.HasPrefix(sub, "git/trees/"):
+			sha := strings.TrimPrefix(sub, "git/trees/")
+			if m.treesWithoutEntries {
+				json.NewEncoder(w).Encode(map[string]any{"sha": sha})
+				return
+			}
+			tree := []map[string]string{}
+			for k := range m.files {
+				if p, ok := strings.CutPrefix(k, repoName+"@"+sha+":"); ok {
+					tree = append(tree, map[string]string{"path": p, "type": "blob"})
+				}
+			}
+			json.NewEncoder(w).Encode(map[string]any{"sha": sha, "tree": tree, "truncated": m.truncateTrees})
+		case r.Method == http.MethodPost && sub == "git/refs":
+			var req struct {
+				Ref string `json:"ref"`
+				SHA string `json:"sha"`
+			}
+			json.NewDecoder(r.Body).Decode(&req)
+			ref := strings.TrimPrefix(req.Ref, "refs/heads/")
+			if _, ok := m.branches[repoName+":"+ref]; ok {
+				http.Error(w, `{"message":"Reference already exists"}`, http.StatusUnprocessableEntity)
+				return
+			}
+			m.branches[repoName+":"+ref] = req.SHA
+			for i := range m.refUpdates {
+				if m.refUpdates[i].SHA == req.SHA {
+					m.refUpdates[i].Ref = ref
+				}
+			}
+			w.WriteHeader(http.StatusCreated)
+			json.NewEncoder(w).Encode(map[string]any{"ref": req.Ref, "object": map[string]string{"sha": req.SHA}})
+		case r.Method == http.MethodPost && sub == "pulls":
+			var req map[string]string
+			json.NewDecoder(r.Body).Decode(&req)
+			m.createdPRs = append(m.createdPRs, req)
+			pr := makePR(900+len(m.createdPRs), "via-maris-clamp[bot]", repoName, repoName, req["head"], m.branches[repoName+":"+req["head"]], m.branches[repoName+":"+req["base"]])
+			pr.Base.Ref = req["base"]
+			m.prs[repoName] = append(m.prs[repoName], pr)
+			w.WriteHeader(http.StatusCreated)
+			json.NewEncoder(w).Encode(pr)
 		case r.Method == http.MethodPatch && strings.HasPrefix(sub, "git/refs/heads/"):
 			if m.rejectNextRef422 {
 				m.rejectNextRef422 = false
@@ -597,6 +668,9 @@ func newMockClampGitHub(t *testing.T, key *rsa.PublicKey) (*mockClampGitHub, *ht
 			}
 			if !matched {
 				m.refUpdates = append(m.refUpdates, mockRefUpdate{Repo: repoName, Ref: ref, SHA: req.SHA, Force: req.Force})
+			}
+			if _, ok := m.branches[repoName+":"+ref]; ok {
+				m.branches[repoName+":"+ref] = req.SHA
 			}
 			for i := range m.prs[repoName] {
 				if m.prs[repoName][i].Head.Ref == ref {
