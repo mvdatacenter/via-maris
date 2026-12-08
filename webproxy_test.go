@@ -120,6 +120,78 @@ func TestWebProxyExamplesLoad(t *testing.T) {
 			t.Errorf("the examples do not refuse %s", h)
 		}
 	}
+	if why, ok := set["storage.googleapis.com"]; ok {
+		t.Errorf("the examples refuse storage.googleapis.com (%q) despite allowWebProxy", why)
+	}
+}
+
+func TestWebProxyPinnedAllowWebProxy(t *testing.T) {
+	dir := t.TempDir()
+	unfronted := writeFile(t, dir, "unfronted-registries.json", webProxyUnfrontedFixture)
+	gw := `{
+  "upstreams": [
+    {"name": "maven", "ecosystem": "Maven", "url": "https://repo.maven.apache.org/maven2", "hold": "720h", "advisories": "malicious"},
+    {"name": "files", "ecosystem": "files", "pinned": [
+      {"name": "shared/tool.tar.gz", "url": "https://storage.googleapis.com/public-bucket/tool.tar.gz", "sha256": "0000000000000000000000000000000000000000000000000000000000000000", "allowWebProxy": true},
+      {"name": "node/a.tar.xz", "url": "https://nodejs.org/dist/a.tar.xz", "sha256": "1111111111111111111111111111111111111111111111111111111111111111", "allowWebProxy": true},
+      {"name": "node/b.tar.xz", "url": "https://nodejs.org/dist/b.tar.xz", "sha256": "2222222222222222222222222222222222222222222222222222222222222222"},
+      {"name": "maven/jar.zip", "url": "https://repo.maven.apache.org/extra/jar.zip", "sha256": "3333333333333333333333333333333333333333333333333333333333333333", "allowWebProxy": true},
+      {"name": "unfronted/blob.tgz", "url": "https://quay.io/blobs/blob.tgz", "sha256": "4444444444444444444444444444444444444444444444444444444444444444", "allowWebProxy": true}
+    ]}
+  ]
+}`
+	set, err := loadRefusedSet(writeFile(t, dir, "via-maris.json", gw), unfronted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if why, ok := set["storage.googleapis.com"]; ok {
+		t.Errorf("storage.googleapis.com refused (%q), want omitted when only pinned with allowWebProxy", why)
+	}
+	for _, want := range []string{"nodejs.org", "repo.maven.apache.org", "quay.io"} {
+		if _, ok := set[want]; !ok {
+			t.Errorf("%s omitted from refused set despite another source naming it", want)
+		}
+	}
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "served-doc")
+	}))
+	defer up.Close()
+	sink := newLineSink()
+	p := newWebProxy(set, defaultRefusalNote, sink)
+	p.lookup = func(ctx context.Context, network, fqdn string) ([]netip.Addr, error) {
+		if network == "ip4" && fqdn == "storage.googleapis.com." {
+			return []netip.Addr{netip.MustParseAddr("93.184.215.14")}, nil
+		}
+		return nil, &net.DNSError{Err: "no such host", Name: fqdn, IsNotFound: true}
+	}
+	p.dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, up.Listener.Addr().String())
+	}
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+	env := &webProxyEnv{proxy: p, server: srv, log: sink}
+
+	resp, body, _, _ := env.send(t, "GET http://storage.googleapis.com/doc HTTP/1.1\r\nHost: storage.googleapis.com\r\nConnection: close\r\n\r\n")
+	if resp.StatusCode != http.StatusOK || body != "served-doc" {
+		t.Fatalf("storage.googleapis.com = %d %q, want 200 served-doc", resp.StatusCode, body)
+	}
+	if line := sink.next(t); line["verdict"] != "served" || line["host"] != "storage.googleapis.com" {
+		t.Errorf("served log line = %v", line)
+	}
+	resp, body, _, _ = env.send(t, "GET http://nodejs.org/dist/a.tar.xz HTTP/1.1\r\nHost: nodejs.org\r\nConnection: close\r\n\r\n")
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("nodejs.org = %d %q, want 403", resp.StatusCode, body)
+	}
+	wantContains(t, body, "refused nodejs.org")
+	if line := sink.next(t); line["verdict"] != "refused" || line["reason"] != "registry" || line["host"] != "nodejs.org" {
+		t.Errorf("refused log line = %v", line)
+	}
+
+	bad := `{"upstreams": [{"name": "files", "ecosystem": "files", "pinned": [{"name": "x", "url": "storage.googleapis.com/x", "sha256": "0000000000000000000000000000000000000000000000000000000000000000", "allowWebProxy": true}]}]}`
+	if _, err := loadRefusedSet(writeFile(t, dir, "bad.json", bad), unfronted); err == nil {
+		t.Error("loadRefusedSet accepted hostless URL on allowWebProxy pinned file")
+	}
 }
 
 func TestWebProxyRefusesUnusableFiles(t *testing.T) {

@@ -76,15 +76,22 @@ func loadRefusedSet(gatewayPath, unfrontedPath string) (map[string]string, error
 			set[host] = why
 		}
 	}
-	putURL := func(raw, field, why string) error {
+	urlHost := func(raw, field string) (string, error) {
 		if raw == "" {
-			return nil
+			return "", nil
 		}
 		u, err := url.Parse(raw)
 		if err != nil || u.Hostname() == "" {
-			return fmt.Errorf("%s: %s %q names no host", gatewayPath, field, raw)
+			return "", fmt.Errorf("%s: %s %q names no host", gatewayPath, field, raw)
 		}
-		put(u.Hostname(), why)
+		return u.Hostname(), nil
+	}
+	putURL := func(raw, field, why string) error {
+		host, err := urlHost(raw, field)
+		if err != nil || host == "" {
+			return err
+		}
+		put(host, why)
 		return nil
 	}
 	for _, up := range gw.Upstreams {
@@ -98,7 +105,14 @@ func loadRefusedSet(gatewayPath, unfrontedPath string) (map[string]string, error
 			put(h, why)
 		}
 		for _, f := range up.Pinned {
-			if err := putURL(f.URL, "upstream "+up.Name+" file "+f.Name+" url", "via-maris pinned file in upstream "+up.Name); err != nil {
+			field := "upstream " + up.Name + " file " + f.Name + " url"
+			if f.AllowWebProxy {
+				if _, err := urlHost(f.URL, field); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			if err := putURL(f.URL, field, "via-maris pinned file in upstream "+up.Name); err != nil {
 				return nil, err
 			}
 		}

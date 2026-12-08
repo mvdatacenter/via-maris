@@ -146,6 +146,9 @@ func TestConfigRefusals(t *testing.T) {
 		{"npm by name without the registry's host", func(c map[string]any) { byNameNPM(c)["hosts"] = []any{"registry.yarnpkg.com"} }, "byName.npm.hosts must include registry.npmjs.org"},
 		{"npm by name on a PyPI name", func(c map[string]any) { byNameNPM(c)["hosts"] = []any{"registry.npmjs.org", "pypi.org"} }, "byName.npm.hosts entry pypi.org is already a PyPI name"},
 		{"npm by name with a port", func(c map[string]any) { byNameNPM(c)["hosts"] = []any{"registry.npmjs.org:443"} }, `byName.npm.hosts entry "registry.npmjs.org:443" is not a bare host name`},
+		{"maven by name with allowWebProxy", func(c map[string]any) {
+			upstreamAt(c, 7)["pinned"].([]any)[0].(map[string]any)["allowWebProxy"] = true
+		}, "sets allowWebProxy, which conflicts with serving its host by name"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			_, err := loadConfig(writeVariant(t, c.edit))

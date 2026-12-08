@@ -81,6 +81,12 @@
           "name": "go/go1.27.3.linux-amd64.tar.gz",
           "url": "https://go.dev/dl/go1.27.3.linux-amd64.tar.gz",
           "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "name": "example/tool.tar.gz",
+          "url": "https://storage.googleapis.com/example-bucket/tool.tar.gz",
+          "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+          "allowWebProxy": true
         }
       ]
     },
