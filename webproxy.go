@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -19,6 +20,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -198,6 +200,8 @@ var webSeriesKinds = []webSeries{
 	{"refused", "not_tls", ""},
 	{"refused", "port", ""},
 	{"failed", "upstream_error", ""},
+	{"failed", "client_error", ""},
+	{"failed", "shutdown", ""},
 }
 
 type webProxy struct {
@@ -206,7 +210,13 @@ type webProxy struct {
 	lookup       func(ctx context.Context, network, host string) ([]netip.Addr, error)
 	dial         func(ctx context.Context, network, addr string) (net.Conn, error)
 	helloTimeout time.Duration
+	idleTimeout  time.Duration
 	transport    *http.Transport
+
+	tunnelMu sync.Mutex
+	closing  bool
+	tunnels  map[net.Conn]struct{}
+	open     sync.WaitGroup
 
 	logMu sync.Mutex
 	log   *json.Encoder
@@ -222,6 +232,8 @@ func newWebProxy(refused map[string]string, note string, logw io.Writer) *webPro
 		lookup:       net.DefaultResolver.LookupNetIP,
 		dial:         (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
 		helloTimeout: 10 * time.Second,
+		idleTimeout:  10 * time.Minute,
+		tunnels:      map[net.Conn]struct{}{},
 		log:          json.NewEncoder(logw),
 		counts:       map[webSeries]uint64{},
 	}
@@ -323,6 +335,25 @@ func normalizeHost(h string) string {
 
 const portRule = "the proxy carries CONNECT to port 443 and http:// to port 80 alone"
 
+func (p *webProxy) nameRefusal(host string) *webRefusal {
+	labels := strings.Split(host, ".")
+	if _, err := netip.ParseAddr(host); err == nil || numericLabel(labels[len(labels)-1]) {
+		return &webRefusal{"address_literal", "an address literal; the proxy carries names alone"}
+	}
+	if len(labels) < 2 {
+		return &webRefusal{"single_label", "a single-label name, which only a search domain resolves"}
+	}
+	for _, s := range reservedSuffixes {
+		if strings.HasSuffix(host, s) || host == s[1:] {
+			return &webRefusal{"private_name", "a name under " + s + ", which only a cluster or a local network resolves"}
+		}
+	}
+	if why, ok := p.refused[host]; ok {
+		return &webRefusal{"registry", "a registry or tool-download host (" + why + ")"}
+	}
+	return nil
+}
+
 func (p *webProxy) check(ctx context.Context, host, port, wantPort string) ([]netip.Addr, *webRefusal, error) {
 	if port != wantPort {
 		says := "port " + port
@@ -331,20 +362,8 @@ func (p *webProxy) check(ctx context.Context, host, port, wantPort string) ([]ne
 		}
 		return nil, &webRefusal{"port", says + "; " + portRule}, nil
 	}
-	labels := strings.Split(host, ".")
-	if _, err := netip.ParseAddr(host); err == nil || numericLabel(labels[len(labels)-1]) {
-		return nil, &webRefusal{"address_literal", "an address literal; the proxy carries names alone"}, nil
-	}
-	if len(labels) < 2 {
-		return nil, &webRefusal{"single_label", "a single-label name, which only a search domain resolves"}, nil
-	}
-	for _, s := range reservedSuffixes {
-		if strings.HasSuffix(host, s) || host == s[1:] {
-			return nil, &webRefusal{"private_name", "a name under " + s + ", which only a cluster or a local network resolves"}, nil
-		}
-	}
-	if why, ok := p.refused[host]; ok {
-		return nil, &webRefusal{"registry", "a registry or tool-download host (" + why + ")"}, nil
+	if r := p.nameRefusal(host); r != nil {
+		return nil, r, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -383,6 +402,12 @@ func (p *webProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	e := &webEntry{start: time.Now(), method: r.Method, client: r.RemoteAddr}
 	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		e.client = h
+	}
+	if p.shuttingDown() {
+		e.host = normalizeHost(r.URL.Hostname())
+		p.finish(e, "failed", "shutdown", "the proxy is shutting down")
+		http.Error(w, "via-maris web-proxy: shutting down", http.StatusServiceUnavailable)
+		return
 	}
 	if r.Method == http.MethodConnect {
 		p.connect(w, r, e)
@@ -423,64 +448,218 @@ func (p *webProxy) connect(w http.ResponseWriter, r *http.Request, e *webEntry) 
 		return
 	}
 	defer client.Close()
+	if !p.track(client, upstream) {
+		p.finish(e, "failed", "shutdown", "the proxy is shutting down")
+		client.SetWriteDeadline(time.Now().Add(time.Second))
+		brw.WriteString("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+		brw.Flush()
+		return
+	}
+	defer p.untrack(client, upstream)
 	if _, err = brw.WriteString("HTTP/1.1 200 Connection established\r\n\r\n"); err == nil {
 		err = brw.Flush()
 	}
 	if err != nil {
-		p.finish(e, "failed", "upstream_error", "answering the CONNECT: "+err.Error())
+		p.finish(e, "failed", "client_error", "answering the CONNECT: "+err.Error())
 		return
 	}
 
 	var hello bytes.Buffer
 	client.SetReadDeadline(time.Now().Add(p.helloTimeout))
-	name, isTLS := readServerName(io.TeeReader(brw.Reader, &hello))
+	read := &lastErrReader{r: brw.Reader}
+	name, ech, isTLS := readServerName(io.TeeReader(read, &hello))
 	client.SetReadDeadline(time.Time{})
 	e.up = int64(hello.Len())
-	if !isTLS {
+	shown := name
+	if shown == "" {
+		shown = "no server name"
+	}
+	var timeout net.Error
+	switch {
+	case hello.Len() == 0 && p.shuttingDown():
+		p.finish(e, "failed", "shutdown", "the proxy shut down before the client sent its ClientHello")
+		return
+	case hello.Len() == 0 && errors.As(read.err, &timeout) && timeout.Timeout():
+		p.finish(e, "failed", "client_error", fmt.Sprintf("the client sent nothing within %s", p.helloTimeout))
+		return
+	case hello.Len() == 0:
+		p.finish(e, "failed", "client_error", "the client closed the tunnel before sending anything")
+		return
+	case read.err != nil && p.shuttingDown():
+		p.finish(e, "failed", "shutdown", "the proxy shut down while the client was sending its ClientHello")
+		return
+	case errors.As(read.err, &timeout) && timeout.Timeout():
+		p.finish(e, "failed", "client_error", fmt.Sprintf("the client sent %d bytes of a ClientHello and then nothing within %s", hello.Len(), p.helloTimeout))
+		return
+	case read.err != nil:
+		p.finish(e, "failed", "client_error", fmt.Sprintf("the client closed the tunnel after %d bytes of a ClientHello", hello.Len()))
+		return
+	case !isTLS:
 		p.finish(e, "refused", "not_tls", "the tunnel did not open with a TLS ClientHello")
 		return
-	}
-	if normalizeHost(name) != e.host {
-		if name == "" {
-			name = "no server name"
+	case normalizeHost(name) == e.host && ech:
+		name = "server name " + name + ", with an encrypted client hello extension"
+	case normalizeHost(name) == e.host:
+		name = "server name " + name
+	case ech && name == "":
+		p.finish(e, "refused", "sni_mismatch", "encrypted client hello with no outer server name")
+		return
+	case ech:
+		if r := p.nameRefusal(normalizeHost(name)); r != nil {
+			p.finish(e, "refused", "sni_mismatch", "encrypted client hello, outer server name "+shown+": "+r.says)
+			return
 		}
-		p.finish(e, "refused", "sni_mismatch", "server name "+name)
+		name = "encrypted client hello, outer server name " + name
+	default:
+		p.finish(e, "refused", "sni_mismatch", "server name "+shown)
 		return
 	}
 	if _, err := upstream.Write(hello.Bytes()); err != nil {
 		p.finish(e, "failed", "upstream_error", err.Error())
 		return
 	}
+	activity := &tunnelActivity{idle: p.idleTimeout}
+	activity.touch()
+	fromClient := io.MultiReader(io.LimitReader(brw.Reader, int64(brw.Reader.Buffered())), &idleConn{client, activity})
 	down := make(chan int64, 1)
 	go func() {
-		n, _ := io.Copy(client, upstream)
+		n, _ := io.Copy(&idleConn{client, activity}, &idleConn{upstream, activity})
 		// The server has finished sending, so the session is over; closing
 		// the client ends the copy below if the client is still open.
 		client.Close()
 		down <- n
 	}()
-	n, _ := io.Copy(upstream, brw.Reader)
+	n, _ := io.Copy(&idleConn{upstream, activity}, fromClient)
 	if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
 		cw.CloseWrite()
 	}
 	e.up += n
 	e.down = <-down
-	p.finish(e, "served", "connect", "server name "+name)
+	p.finish(e, "served", "connect", name)
 }
 
-func readServerName(r io.Reader) (name string, isTLS bool) {
+func (p *webProxy) track(conns ...net.Conn) bool {
+	p.tunnelMu.Lock()
+	defer p.tunnelMu.Unlock()
+	if p.closing {
+		return false
+	}
+	for _, c := range conns {
+		p.tunnels[c] = struct{}{}
+	}
+	p.open.Add(1)
+	return true
+}
+
+func (p *webProxy) untrack(conns ...net.Conn) {
+	p.tunnelMu.Lock()
+	for _, c := range conns {
+		delete(p.tunnels, c)
+	}
+	p.tunnelMu.Unlock()
+	p.open.Done()
+}
+
+func (p *webProxy) shuttingDown() bool {
+	p.tunnelMu.Lock()
+	defer p.tunnelMu.Unlock()
+	return p.closing
+}
+
+type lastErrReader struct {
+	r   io.Reader
+	err error
+}
+
+func (r *lastErrReader) Read(b []byte) (int, error) {
+	n, err := r.r.Read(b)
+	if err != nil {
+		r.err = err
+	}
+	return n, err
+}
+
+func (p *webProxy) closeTunnels() {
+	p.tunnelMu.Lock()
+	defer p.tunnelMu.Unlock()
+	p.closing = true
+	for c := range p.tunnels {
+		c.Close()
+	}
+}
+
+func (p *webProxy) waitTunnels(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		p.open.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("tunnels still open at shutdown: %w", ctx.Err())
+	}
+}
+
+type tunnelActivity struct {
+	idle time.Duration
+	last atomic.Int64
+}
+
+func (a *tunnelActivity) touch() { a.last.Store(time.Now().UnixNano()) }
+
+func (a *tunnelActivity) quietFor() time.Duration {
+	return time.Since(time.Unix(0, a.last.Load()))
+}
+
+// A read that times out while the other direction still carries bytes waits on.
+type idleConn struct {
+	net.Conn
+	a *tunnelActivity
+}
+
+func (c *idleConn) Read(b []byte) (int, error) {
+	for {
+		c.Conn.SetReadDeadline(time.Now().Add(c.a.idle))
+		n, err := c.Conn.Read(b)
+		if n > 0 {
+			c.a.touch()
+		}
+		var ne net.Error
+		if n == 0 && errors.As(err, &ne) && ne.Timeout() && c.a.quietFor() < c.a.idle {
+			continue
+		}
+		return n, err
+	}
+}
+
+func (c *idleConn) Write(b []byte) (int, error) {
+	c.Conn.SetWriteDeadline(time.Now().Add(c.a.idle))
+	n, err := c.Conn.Write(b)
+	if n > 0 {
+		c.a.touch()
+	}
+	return n, err
+}
+
+func readServerName(r io.Reader) (name string, ech, isTLS bool) {
 	var hello *tls.ClientHelloInfo
 	errRead := errors.New("hello read")
 	_ = tls.Server(readOnlyConn{r}, &tls.Config{
+		GetEncryptedClientHelloKeys: func(h *tls.ClientHelloInfo) ([]tls.EncryptedClientHelloKey, error) {
+			hello, ech = h, true
+			return nil, errRead
+		},
 		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
 			hello = h
 			return nil, errRead
 		},
 	}).Handshake()
 	if hello == nil {
-		return "", false
+		return "", false, false
 	}
-	return hello.ServerName, true
+	return hello.ServerName, ech, true
 }
 
 type readOnlyConn struct{ r io.Reader }
@@ -521,7 +700,12 @@ func (p *webProxy) plain(w http.ResponseWriter, r *http.Request, e *webEntry) {
 	if r.Body != nil && r.Body != http.NoBody {
 		r.Body = body
 	}
-	cw := &countingWriter{ResponseWriter: w}
+	cw := &countingWriter{ResponseWriter: w, p: p}
+	defer func() {
+		if cw.upgraded != nil {
+			p.untrack(cw.upgraded)
+		}
+	}()
 	var failure error
 	rp := &httputil.ReverseProxy{
 		// Hop-by-hop headers, Proxy-Authorization among them, are dropped
@@ -531,19 +715,26 @@ func (p *webProxy) plain(w http.ResponseWriter, r *http.Request, e *webEntry) {
 		ErrorLog:  log.New(io.Discard, "", 0),
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			failure = err
+			if cw.refusedAtShutdown {
+				return
+			}
 			http.Error(w, "via-maris web-proxy: could not reach "+e.host+": "+err.Error(), http.StatusBadGateway)
 		},
 	}
 	defer func() {
 		if v := recover(); v != nil {
-			e.up, e.down = body.n, cw.n
+			e.up, e.down = body.n+atomic.LoadInt64(&cw.upgradedUp), atomic.LoadInt64(&cw.n)
 			p.finish(e, "failed", "upstream_error", "the response was cut off after its headers")
 			panic(v)
 		}
 	}()
 	rp.ServeHTTP(cw, r.WithContext(context.WithValue(r.Context(), checkedAddrs{}, addrs)))
-	e.up, e.down = body.n, cw.n
-	if failure != nil {
+	e.up, e.down = body.n+atomic.LoadInt64(&cw.upgradedUp), atomic.LoadInt64(&cw.n)
+	switch {
+	case cw.refusedAtShutdown:
+		p.finish(e, "failed", "shutdown", "the proxy is shutting down")
+		return
+	case failure != nil:
 		p.finish(e, "failed", "upstream_error", failure.Error())
 		return
 	}
@@ -565,8 +756,12 @@ func (c *countingReader) Close() error { return c.r.Close() }
 
 type countingWriter struct {
 	http.ResponseWriter
-	n      int64
-	status int
+	p                 *webProxy
+	n                 int64
+	upgradedUp        int64
+	status            int
+	upgraded          net.Conn
+	refusedAtShutdown bool
 }
 
 func (c *countingWriter) WriteHeader(code int) {
@@ -581,13 +776,49 @@ func (c *countingWriter) Write(b []byte) (int, error) {
 		c.status = http.StatusOK
 	}
 	n, err := c.ResponseWriter.Write(b)
-	c.n += int64(n)
+	atomic.AddInt64(&c.n, int64(n))
 	return n, err
 }
 
-// Unwrap lets the reverse proxy flush a streamed answer and take over an
-// upgraded connection through the writer underneath.
+// Unwrap lets the reverse proxy flush a streamed answer through the writer
+// underneath.
 func (c *countingWriter) Unwrap() http.ResponseWriter { return c.ResponseWriter }
+
+func (c *countingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, brw, err := http.NewResponseController(c.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !c.p.track(conn) {
+		conn.Close()
+		c.refusedAtShutdown = true
+		return nil, nil, errors.New("the proxy is shutting down")
+	}
+	c.upgraded = conn
+	c.status = http.StatusSwitchingProtocols
+	activity := &tunnelActivity{idle: c.p.idleTimeout}
+	activity.touch()
+	counted := &countingConn{Conn: &idleConn{conn, activity}, w: c}
+	buffered := io.LimitReader(brw.Reader, int64(brw.Reader.Buffered()))
+	return counted, bufio.NewReadWriter(bufio.NewReader(io.MultiReader(buffered, counted)), bufio.NewWriter(counted)), nil
+}
+
+type countingConn struct {
+	net.Conn
+	w *countingWriter
+}
+
+func (c *countingConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	atomic.AddInt64(&c.w.upgradedUp, int64(n))
+	return n, err
+}
+
+func (c *countingConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	atomic.AddInt64(&c.w.n, int64(n))
+	return n, err
+}
 
 func (p *webProxy) metrics(w http.ResponseWriter, r *http.Request) {
 	p.countMu.Lock()
@@ -661,7 +892,15 @@ func webProxyMain(path string) error {
 	}
 	shutdown, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	srv.Shutdown(shutdown)
+	if err := p.shutdown(shutdown, srv); err != nil {
+		log.Printf("web-proxy: shutdown cut short: %v", err)
+	}
 	metricsSrv.Shutdown(shutdown)
 	return nil
+}
+
+func (p *webProxy) shutdown(ctx context.Context, srv *http.Server) error {
+	p.closeTunnels()
+	tunnelErr := p.waitTunnels(ctx)
+	return errors.Join(tunnelErr, srv.Shutdown(ctx))
 }
