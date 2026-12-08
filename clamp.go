@@ -319,7 +319,7 @@ func (r *clampRun) run(ctx context.Context) error {
 	sort.Slice(repos, func(i, j int) bool { return repos[i].FullName < repos[j].FullName })
 
 	var stats clampStats
-	var stuck, unrelocked []string
+	var stuck, unrelocked, unchecked []string
 	writes := 0
 	for _, repo := range repos {
 		if writes >= r.cfg.MaxWritesPerPass {
@@ -343,8 +343,11 @@ func (r *clampRun) run(ctx context.Context) error {
 				writes++
 				stats.relocked++
 			}
-			if res.unhandled != "" {
-				unrelocked = append(unrelocked, res.unhandled)
+			if res.unrelocked != "" {
+				unrelocked = append(unrelocked, res.unrelocked)
+			}
+			if res.unchecked != "" {
+				unchecked = append(unchecked, res.unchecked)
 			}
 		}
 		for _, pr := range prs {
@@ -403,6 +406,10 @@ func (r *clampRun) run(ctx context.Context) error {
 	if len(unrelocked) > 0 {
 		failures = append(failures, fmt.Sprintf("%d base branch(es) lock held versions no served release replaces: %s",
 			len(unrelocked), strings.Join(unrelocked, ", ")))
+	}
+	if len(unchecked) > 0 {
+		failures = append(failures, fmt.Sprintf("%d base branch(es) went unchecked, because their lockfiles could not be listed: %s",
+			len(unchecked), strings.Join(unchecked, ", ")))
 	}
 	if len(failures) > 0 {
 		return errors.New(strings.Join(failures, "; "))

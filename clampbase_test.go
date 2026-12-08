@@ -201,7 +201,24 @@ func TestClampDependabotNamesBaseBranchTooLargeToList(t *testing.T) {
 	if err == nil {
 		t.Fatal("pass succeeded over a base branch it could not list")
 	}
-	wantContains(t, err.Error(), "mvdatacenter/app@main (GitHub truncated the recursive file listing)")
+	wantContains(t, err.Error(), "1 base branch(es) went unchecked, because their lockfiles could not be listed: mvdatacenter/app@main (GitHub truncated the recursive file listing)")
+	if strings.Contains(err.Error(), "lock held versions") {
+		t.Fatalf("pass error claims held versions on a branch it never read: %v", err)
+	}
+}
+
+func TestClampDependabotFailsOnTreeListingWithoutEntries(t *testing.T) {
+	env := newClampTestEnv(t, 20)
+	heldTransitiveYarnBase(t, env)
+	env.gh.treesWithoutEntries = true
+	err := env.run.run(context.Background())
+	if err == nil {
+		t.Fatal("pass succeeded over a tree listing that carried no entries field")
+	}
+	wantContains(t, err.Error(), "the response carries no sha or tree")
+	if len(env.gh.refUpdates) != 0 || len(env.gh.createdPRs) != 0 {
+		t.Fatalf("pass wrote after an unreadable tree listing: refs=%v prs=%v", env.gh.refUpdates, env.gh.createdPRs)
+	}
 }
 
 func TestClampDependabotReusesRelockBranchLeftByClosedPullRequest(t *testing.T) {

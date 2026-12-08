@@ -343,30 +343,31 @@ func TestNPMVerdictsEndpoint(t *testing.T) {
 }
 
 type mockClampGitHub struct {
-	mu               sync.Mutex
-	key              *rsa.PublicKey
-	askedPermissions string
-	repos            []map[string]any
-	prs              map[string][]pullRequest
-	prFiles          map[string][]pullFile
-	prCommits        map[string][]pullCommit
-	mergeable        map[string]*bool
-	files            map[string]string
-	commits          map[string]string
-	trees            map[string]map[string]string
-	blobs            map[string]string
-	comments         map[string][]issueComment
-	compare          map[string][2]string
-	events           map[string][]issueEvent
-	refUpdates       []mockRefUpdate
-	rejectNextRef422 bool
-	headMovedTo      string
-	failNextPRs500   bool
-	seq              int
-	branches         map[string]string
-	parents          map[string][]string
-	createdPRs       []map[string]string
-	truncateTrees    bool
+	mu                  sync.Mutex
+	key                 *rsa.PublicKey
+	askedPermissions    string
+	repos               []map[string]any
+	prs                 map[string][]pullRequest
+	prFiles             map[string][]pullFile
+	prCommits           map[string][]pullCommit
+	mergeable           map[string]*bool
+	files               map[string]string
+	commits             map[string]string
+	trees               map[string]map[string]string
+	blobs               map[string]string
+	comments            map[string][]issueComment
+	compare             map[string][2]string
+	events              map[string][]issueEvent
+	refUpdates          []mockRefUpdate
+	rejectNextRef422    bool
+	headMovedTo         string
+	failNextPRs500      bool
+	seq                 int
+	branches            map[string]string
+	parents             map[string][]string
+	createdPRs          []map[string]string
+	truncateTrees       bool
+	treesWithoutEntries bool
 }
 
 type mockRefUpdate struct {
@@ -606,7 +607,11 @@ func newMockClampGitHub(t *testing.T, key *rsa.PublicKey) (*mockClampGitHub, *ht
 			json.NewEncoder(w).Encode(map[string]any{"ref": "refs/heads/" + ref, "object": map[string]string{"sha": sha}})
 		case r.Method == http.MethodGet && strings.HasPrefix(sub, "git/trees/"):
 			sha := strings.TrimPrefix(sub, "git/trees/")
-			var tree []map[string]string
+			if m.treesWithoutEntries {
+				json.NewEncoder(w).Encode(map[string]any{"sha": sha})
+				return
+			}
+			tree := []map[string]string{}
 			for k := range m.files {
 				if p, ok := strings.CutPrefix(k, repoName+"@"+sha+":"); ok {
 					tree = append(tree, map[string]string{"path": p, "type": "blob"})

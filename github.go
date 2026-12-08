@@ -680,6 +680,7 @@ func (a *githubApp) npmLockfilePaths(ctx context.Context, fullName, sha string) 
 		return nil, err
 	}
 	var tree struct {
+		SHA  string `json:"sha"`
 		Tree []struct {
 			Path string `json:"path"`
 			Type string `json:"type"`
@@ -692,8 +693,14 @@ func (a *githubApp) npmLockfilePaths(ctx context.Context, fullName, sha string) 
 	if tree.Truncated {
 		return nil, errTreeTruncated
 	}
+	if tree.SHA == "" || tree.Tree == nil {
+		return nil, fmt.Errorf("%s: listing tree %s: the response carries no sha or tree", fullName, sha)
+	}
 	var out []string
 	for _, e := range tree.Tree {
+		if e.Path == "" || e.Type == "" {
+			return nil, fmt.Errorf("%s: listing tree %s: an entry carries no path or type", fullName, sha)
+		}
 		if e.Type != "blob" || slices.Contains(strings.Split(e.Path, "/"), "node_modules") {
 			continue
 		}

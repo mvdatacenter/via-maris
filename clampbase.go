@@ -19,8 +19,9 @@ const baseClampBranchPrefix = "via-maris/relock/"
 func baseClampBranch(base string) string { return baseClampBranchPrefix + base }
 
 type baseClampResult struct {
-	wrote     bool
-	unhandled string
+	wrote      bool
+	unrelocked string
+	unchecked  string
 }
 
 func clampBaseBranches(repo repository, prs []pullRequest) []string {
@@ -59,7 +60,7 @@ func (r *clampRun) clampBaseBranch(ctx context.Context, fullName, branch string,
 	lockPaths, err := r.gh.npmLockfilePaths(ctx, fullName, tip)
 	if errors.Is(err, errTreeTruncated) {
 		log.Printf("clamp-dependabot: %s: %v at %s, its lockfiles are unchecked", where, err, tip)
-		return baseClampResult{unhandled: where + " (" + err.Error() + ")"}, nil
+		return baseClampResult{unchecked: where + " (" + err.Error() + ")"}, nil
 	}
 	if err != nil {
 		return baseClampResult{}, err
@@ -112,7 +113,7 @@ func (r *clampRun) clampBaseBranch(ctx context.Context, fullName, branch string,
 
 	if len(blocking) > 0 {
 		log.Printf("clamp-dependabot: %s: locks held versions no served release replaces: %s", where, strings.Join(blocking, "; "))
-		return baseClampResult{unhandled: where + " (" + strings.Join(blocking, "; ") + ")"}, nil
+		return baseClampResult{unrelocked: where + " (" + strings.Join(blocking, "; ") + ")"}, nil
 	}
 	if len(updates) == 0 {
 		return baseClampResult{}, nil
