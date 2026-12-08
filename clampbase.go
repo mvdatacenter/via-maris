@@ -20,7 +20,6 @@ func baseClampBranch(base string) string { return baseClampBranchPrefix + base }
 
 type baseClampResult struct {
 	wrote     bool
-	action    string
 	unhandled string
 }
 
@@ -52,7 +51,7 @@ func (r *clampRun) clampBaseBranch(ctx context.Context, fullName, branch string,
 	tip, err := r.gh.branchTip(ctx, fullName, branch)
 	if errors.Is(err, os.ErrNotExist) {
 		log.Printf("clamp-dependabot: %s: skipped: branch has no commit to read", where)
-		return baseClampResult{action: "skipped"}, nil
+		return baseClampResult{}, nil
 	}
 	if err != nil {
 		return baseClampResult{}, err
@@ -60,7 +59,7 @@ func (r *clampRun) clampBaseBranch(ctx context.Context, fullName, branch string,
 	lockPaths, err := r.gh.npmLockfilePaths(ctx, fullName, tip)
 	if errors.Is(err, errTreeTruncated) {
 		log.Printf("clamp-dependabot: %s: %v at %s, its lockfiles are unchecked", where, err, tip)
-		return baseClampResult{action: "skipped", unhandled: where + " (" + err.Error() + ")"}, nil
+		return baseClampResult{unhandled: where + " (" + err.Error() + ")"}, nil
 	}
 	if err != nil {
 		return baseClampResult{}, err
@@ -113,10 +112,10 @@ func (r *clampRun) clampBaseBranch(ctx context.Context, fullName, branch string,
 
 	if len(blocking) > 0 {
 		log.Printf("clamp-dependabot: %s: locks held versions no served release replaces: %s", where, strings.Join(blocking, "; "))
-		return baseClampResult{action: "skipped", unhandled: where + " (" + strings.Join(blocking, "; ") + ")"}, nil
+		return baseClampResult{unhandled: where + " (" + strings.Join(blocking, "; ") + ")"}, nil
 	}
 	if len(updates) == 0 {
-		return baseClampResult{action: "skipped"}, nil
+		return baseClampResult{}, nil
 	}
 
 	head := baseClampBranch(branch)
@@ -135,7 +134,7 @@ func (r *clampRun) clampBaseBranch(ctx context.Context, fullName, branch string,
 		}
 		if current {
 			log.Printf("clamp-dependabot: %s: skipped: relock pull request #%d already carries %s", where, open.Number, strings.Join(clamped, "; "))
-			return baseClampResult{action: "skipped"}, nil
+			return baseClampResult{}, nil
 		}
 	}
 
@@ -148,7 +147,7 @@ func (r *clampRun) clampBaseBranch(ctx context.Context, fullName, branch string,
 			return baseClampResult{}, err
 		}
 		log.Printf("clamp-dependabot: %s: rebuilt relock pull request #%d on %s as %s", where, open.Number, tip, sha)
-		return baseClampResult{wrote: true, action: "committed"}, nil
+		return baseClampResult{wrote: true}, nil
 	}
 	err = r.gh.createBranch(ctx, fullName, head, sha)
 	if errors.Is(err, errRefExists) {
@@ -162,7 +161,7 @@ func (r *clampRun) clampBaseBranch(ctx context.Context, fullName, branch string,
 		return baseClampResult{}, err
 	}
 	log.Printf("clamp-dependabot: %s: opened relock pull request #%d (%s)", where, pr.Number, strings.Join(clamped, "; "))
-	return baseClampResult{wrote: true, action: "committed"}, nil
+	return baseClampResult{wrote: true}, nil
 }
 
 func (r *clampRun) relockCurrent(ctx context.Context, fullName, branch, tip string, pr pullRequest, updates map[string]string) (bool, error) {
