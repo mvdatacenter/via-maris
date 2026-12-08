@@ -53,9 +53,10 @@ type Exception struct {
 }
 
 type PinnedFile struct {
-	Name   string `json:"name"`
-	URL    string `json:"url"`
-	SHA256 string `json:"sha256"`
+	Name          string `json:"name"`
+	URL           string `json:"url"`
+	SHA256        string `json:"sha256"`
+	AllowWebProxy bool   `json:"allowWebProxy,omitempty"`
 }
 
 type Upstream struct {
@@ -358,6 +359,9 @@ func (m *MavenByName) validate(c *Config, taken []string) error {
 			return fmt.Errorf("byName.maven.files %q names no files upstream that holds its files", m.Files)
 		}
 		for _, f := range files.Pinned {
+			if f.AllowWebProxy {
+				return fmt.Errorf("byName.maven: file %s sets allowWebProxy, which conflicts with serving its host by name", f.Name)
+			}
 			r, ok := splitRoot(f.URL)
 			if !ok {
 				return fmt.Errorf("byName.maven: file %s url %q has a query or fragment", f.Name, f.URL)
