@@ -280,6 +280,8 @@ func TestObserveFlowCountsExternalPolicyDrops(t *testing.T) {
 		{"audit", func(f *testFlow) { f.verdict = 4 }, ""},
 		{"invalid packet", func(f *testFlow) { f.reason = 134 }, ""},
 		{"cluster", func(f *testFlow) { f.destLabel = "reserved:host" }, ""},
+		{"no identity", func(f *testFlow) { f.destLabel = "" }, ""},
+		{"no destination", func(f *testFlow) { f.destName, f.destIP = "", "" }, ""},
 		{"service", func(f *testFlow) { f.destIP = "10.96.0.1" }, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -295,6 +297,40 @@ func TestObserveFlowCountsExternalPolicyDrops(t *testing.T) {
 			}
 			if metricsText(c) != metricsText(want) {
 				t.Errorf("got %s, want %s", metricsText(c), metricsText(want))
+			}
+		})
+	}
+}
+
+func TestObserveFlowRejectsMalformedNestedMessages(t *testing.T) {
+	set := &policySet{by: map[string]*egressPolicy{"workspace": compiled(t, policyJSON("1"))}}
+	bad := []byte{0xff}
+	flow := func(tf testFlow, field int, data []byte) []byte {
+		top, err := pbParse(tf.response())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pbBytes(nil, respFlow, pbBytes(top[respFlow][0], field, data))
+	}
+	drop := policyDrop("example.org", "")
+	drop.destLabel = ""
+	verdict := policyVerdict("example.org", "")
+	dns := dnsRequest("")
+	src := pbString(pbString(nil, endpointNS, "workspace"), endpointLabels, workspacePod[0])
+	for name, buf := range map[string][]byte{
+		"lost events": pbBytes(nil, respLostEvents, bad),
+		"source":      pbBytes(nil, respFlow, pbBytes(nil, flowSource, bad)),
+		"event type":  pbBytes(nil, respFlow, pbBytes(pbBytes(nil, flowSource, src), flowEventType, bad)),
+		"destination": flow(drop, flowDest, bad),
+		"policy":      flow(verdict, flowEgressBy, bad),
+		"IP":          flow(policyDrop("example.org", ""), flowIP, bad),
+		"L7":          flow(dns, flowL7, bad),
+		"DNS":         flow(dns, flowL7, pbBytes(pbVarint(nil, l7Type, 1), l7DNS, bad)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newUnlistedCounter([]string{"workspace"})
+			if err := observeFlow(buf, set, c); err == nil || !strings.Contains(err.Error(), name) {
+				t.Errorf("got %v, want a relay error naming %s", err, name)
 			}
 		})
 	}
@@ -360,24 +396,36 @@ func TestObserveFlowCountsWhatEnforcementWouldRefuse(t *testing.T) {
 }
 
 func TestFlowsRequestFiltersEachNamespace(t *testing.T) {
-	req, err := pbParse(flowsRequest([]string{"arc-runners", "workspace"}))
+	namespaces := []string{"arc-runners", "workspace"}
+	checkFlowsRequest(t, flowsRequest(namespaces), namespaces)
+}
+
+func checkFlowsRequest(t *testing.T, body []byte, namespaces []string) {
+	t.Helper()
+	req, err := pbParse(body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if req.uint(3) != 1 {
-		t.Error("follow is not set")
+	if len(req) != 2 || len(req[3]) != 1 || req.uint(3) != 1 {
+		t.Errorf("want only follow and whitelist in request, got %v", req)
 	}
-	if len(req[6]) != 2 {
+	if len(req[6]) != len(namespaces) {
 		t.Fatalf("%d whitelist filters, want one per namespace", len(req[6]))
 	}
-	for i, ns := range []string{"arc-runners", "workspace"} {
-		ff, _ := pbParse(req[6][i])
+	for i, ns := range namespaces {
+		ff, err := pbParse(req[6][i])
+		if err != nil || len(ff) != 2 || len(ff[2]) != 1 {
+			t.Fatalf("filter %d must select only source pod and event types, got %v (%v)", i, ff, err)
+		}
 		if got := ff.str(2); got != ns+"/" {
 			t.Errorf("filter %d source_pod %q", i, got)
 		}
 		var types []uint64
 		for _, et := range ff[6] {
-			m, _ := pbParse(et)
+			m, err := pbParse(et)
+			if err != nil || len(m) != 1 || len(m[1]) != 1 {
+				t.Fatalf("filter %d event type %v (%v)", i, m, err)
+			}
 			types = append(types, m.uint(1))
 		}
 		if fmt.Sprint(types) != "[5 129]" {
@@ -583,10 +631,11 @@ func TestEgressObserveCountsUntilTheRelayStreamEnds(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), `grpc-status "14" relay going away`) {
 		t.Fatalf("observer ended with %v, want the relay's status", err)
 	}
-	req, _ := pbParse((<-got)[5:])
-	if len(req[6]) != 1 {
-		t.Errorf("request filters %d namespaces", len(req[6]))
+	frame := <-got
+	if len(frame) < 5 || frame[0] != 0 || int(binary.BigEndian.Uint32(frame[1:])) != len(frame)-5 {
+		t.Fatalf("bad GetFlows frame %x", frame)
 	}
+	checkFlowsRequest(t, frame[5:], []string{"workspace"})
 	out := metricsText(c)
 	for _, want := range []string{
 		`{policy_namespace="workspace",kind="dns",destination="pypi.org."} 1`,
