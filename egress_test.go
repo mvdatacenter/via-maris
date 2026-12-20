@@ -193,6 +193,9 @@ type testFlow struct {
 	dnsType   uint64
 	destName  string
 	destIP    string
+	destLabel string
+	verdict   uint64
+	reason    uint64
 	allowedBy [][]string
 }
 
@@ -202,6 +205,13 @@ func (tf testFlow) response() []byte {
 		src = pbString(src, endpointLabels, l)
 	}
 	f := pbBytes(nil, flowSource, src)
+	if tf.destLabel != "" {
+		f = pbBytes(f, 9, pbString(nil, 4, tf.destLabel))
+	}
+	if tf.verdict != 0 {
+		f = pbVarint(f, 2, tf.verdict)
+		f = pbVarint(f, 25, tf.reason)
+	}
 	f = pbBytes(f, flowEventType, pbVarint(nil, eventTypeType, tf.eventType))
 	if tf.direction != 0 {
 		f = pbVarint(f, flowDirection, tf.direction)
@@ -239,6 +249,55 @@ func dnsRequest(q string) testFlow {
 
 func policyVerdict(dst, ip string, allowedBy ...[]string) testFlow {
 	return testFlow{ns: "workspace", labels: workspacePod, eventType: 5, direction: 2, destName: dst, destIP: ip, allowedBy: allowedBy}
+}
+
+func policyDrop(dst, ip string) testFlow {
+	tf := policyVerdict(dst, ip)
+	tf.verdict, tf.reason = 2, 133 // DROPPED, POLICY_DENIED in Cilium v1.19.0 flow.proto
+	tf.destLabel = "reserved:world"
+	return tf
+}
+
+func TestObserveFlowCountsExternalPolicyDrops(t *testing.T) {
+	set := &policySet{
+		by:       map[string]*egressPolicy{"workspace": compiled(t, policyJSON("1"))},
+		services: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")},
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*testFlow)
+		want string
+	}{
+		{"default deny", func(f *testFlow) {}, "example.org"},
+		{"explicit deny", func(f *testFlow) { f.reason = 181 }, "example.org"},
+		{"IPv4", func(f *testFlow) { f.destLabel = "reserved:world-ipv4" }, "example.org"},
+		{"IPv6 without DNS", func(f *testFlow) {
+			f.destLabel, f.destIP, f.destName = "reserved:world-ipv6", "2001:db8::1", ""
+		}, "2001:db8::1"},
+		{"another pod", func(f *testFlow) { f.labels = nil }, ""},
+		{"ingress", func(f *testFlow) { f.direction = 1 }, ""},
+		{"drop notification", func(f *testFlow) { f.eventType = 1 }, ""},
+		{"audit", func(f *testFlow) { f.verdict = 4 }, ""},
+		{"invalid packet", func(f *testFlow) { f.reason = 134 }, ""},
+		{"cluster", func(f *testFlow) { f.destLabel = "reserved:host" }, ""},
+		{"service", func(f *testFlow) { f.destIP = "10.96.0.1" }, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tf := policyDrop("example.org", "192.0.2.1")
+			tc.edit(&tf)
+			c := newUnlistedCounter([]string{"workspace"})
+			if err := observeFlow(tf.response(), set, c); err != nil {
+				t.Fatal(err)
+			}
+			want := newUnlistedCounter([]string{"workspace"})
+			if tc.want != "" {
+				want.add("workspace", "connection", tc.want)
+			}
+			if metricsText(c) != metricsText(want) {
+				t.Errorf("got %s, want %s", metricsText(c), metricsText(want))
+			}
+		})
+	}
 }
 
 func TestObserveFlowCountsWhatEnforcementWouldRefuse(t *testing.T) {
@@ -513,6 +572,7 @@ func TestEgressObserveCountsUntilTheRelayStreamEnds(t *testing.T) {
 		dnsRequest("github.com.").response(),
 		policyVerdict("pypi.org", "151.101.0.223", []string{allowAnyEgress}).response(),
 		policyVerdict("prometheus.prometheus.svc.cluster.local", "10.105.51.215", []string{allowAnyEgress}).response(),
+		policyDrop("", "192.0.2.1").response(),
 		lostEvents(3, 2),
 	})
 	cfg := &EgressConfig{Listen: ":0", Relay: relay, ServiceCIDRs: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}}
@@ -531,6 +591,7 @@ func TestEgressObserveCountsUntilTheRelayStreamEnds(t *testing.T) {
 	for _, want := range []string{
 		`{policy_namespace="workspace",kind="dns",destination="pypi.org."} 1`,
 		`{policy_namespace="workspace",kind="connection",destination="pypi.org"} 1`,
+		`{policy_namespace="workspace",kind="connection",destination="192.0.2.1"} 1`,
 		`via_maris_egress_lost_events_total{source="HUBBLE_RING_BUFFER"} 2`,
 	} {
 		if !strings.Contains(out, want) {

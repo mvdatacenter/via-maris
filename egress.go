@@ -592,9 +592,11 @@ const (
 	respLostEvents = 3  // GetFlowsResponse.lost_events
 	lostSource     = 1  // LostEvent.source
 	lostNumEvents  = 2  // LostEvent.num_events_lost
+	flowVerdict    = 2  // Flow.verdict
 	flowIP         = 5  // Flow.IP
 	ipDestination  = 2  // IP.destination
 	flowSource     = 8  // Flow.source
+	flowDest       = 9  // Flow.destination
 	endpointNS     = 3  // Endpoint.namespace
 	endpointLabels = 4  // Endpoint.labels
 	flowDestNames  = 14 // Flow.destination_names
@@ -605,9 +607,40 @@ const (
 	flowEventType  = 19 // Flow.event_type
 	eventTypeType  = 1  // CiliumEventType.type
 	flowDirection  = 22 // Flow.traffic_direction; EGRESS is 2
+	flowDropReason = 25 // Flow.drop_reason_desc
 	flowEgressBy   = 21001
 	policyLabels   = 3 // Policy.labels
+	verdictDropped = 2
+	policyDenied   = 133 // POLICY_DENIED (default deny)
+	policyDeny     = 181 // POLICY_DENY (explicit deny)
 )
+
+// An enforced policy has no allow-any-egress rule. Hubble reports its
+// refusals in the policy verdict itself. Reading only type 5 avoids counting
+// the same packet again through a separate drop notification.
+func unlistedConnection(f pbMsg) bool {
+	if f.uint(flowVerdict) == verdictDropped {
+		if reason := f.uint(flowDropReason); reason != policyDenied && reason != policyDeny {
+			return false
+		}
+		for _, label := range f.sub(flowDest).strs(endpointLabels) {
+			switch label {
+			case "reserved:world", "reserved:world-ipv4", "reserved:world-ipv6":
+				return true
+			}
+		}
+		return false
+	}
+	for _, raw := range f[flowEgressBy] {
+		pm, _ := pbParse(raw)
+		for _, label := range pm.strs(policyLabels) {
+			if label == allowAnyEgress {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 func observeFlow(buf []byte, set *policySet, c *unlistedCounter) error {
 	top, err := pbParse(buf)
@@ -633,26 +666,19 @@ func observeFlow(buf []byte, set *policySet, c *unlistedCounter) error {
 	}
 	switch f.sub(flowEventType).uint(eventTypeType) {
 	case 5:
-		if f.uint(flowDirection) != 2 {
+		if f.uint(flowDirection) != 2 || !unlistedConnection(f) {
 			return nil
 		}
-		for _, raw := range f[flowEgressBy] {
-			pm, _ := pbParse(raw)
-			for _, l := range pm.strs(policyLabels) {
-				if l != allowAnyEgress {
-					continue
-				}
-				ip := f.sub(flowIP).str(ipDestination)
-				if set.isService(ip) {
-					return nil
-				}
-				dst := f.str(flowDestNames)
-				if dst == "" {
-					dst = ip
-				}
-				c.add(ns, "connection", dst)
-				return nil
-			}
+		ip := f.sub(flowIP).str(ipDestination)
+		if set.isService(ip) {
+			return nil
+		}
+		dst := f.str(flowDestNames)
+		if dst == "" {
+			dst = ip
+		}
+		if dst != "" {
+			c.add(ns, "connection", dst)
 		}
 	case 129:
 		l7 := f.sub(flowL7)
