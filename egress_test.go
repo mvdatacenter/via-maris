@@ -681,12 +681,12 @@ func TestEgressObserveCountsUntilTheRelayStreamEnds(t *testing.T) {
 	checkFlowsRequest(t, frame[5:], []string{"workspace"})
 	out := metricsText(c)
 	for _, want := range []string{
-		`{policy_namespace="workspace",kind="dns",destination="pypi.org."} 1`,
-		`{policy_namespace="workspace",kind="connection",destination="pypi.org"} 1`,
-		`{policy_namespace="workspace",kind="connection",destination="192.0.2.1"} 1`,
+		`via_maris_egress_unlisted_total{policy_namespace="workspace",kind="dns",destination="pypi.org."} 1`,
+		`via_maris_egress_unlisted_total{policy_namespace="workspace",kind="connection",destination="pypi.org"} 1`,
+		`via_maris_egress_unlisted_total{policy_namespace="workspace",kind="connection",destination="192.0.2.1"} 1`,
 		`via_maris_egress_lost_events_total{source="HUBBLE_RING_BUFFER"} 2`,
 	} {
-		if !strings.Contains(out, want) {
+		if !strings.Contains(out, "\n"+want+"\n") {
 			t.Errorf("metrics lack %s:\n%s", want, out)
 		}
 	}
