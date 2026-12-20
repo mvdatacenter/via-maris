@@ -315,24 +315,67 @@ func TestObserveFlowRejectsMalformedNestedMessages(t *testing.T) {
 	drop := policyDrop("example.org", "")
 	drop.destLabel = ""
 	verdict := policyVerdict("example.org", "")
+	allowed := policyVerdict("example.org", "", []string{allowAnyEgress})
 	dns := dnsRequest("")
 	src := pbString(pbString(nil, endpointNS, "workspace"), endpointLabels, workspacePod[0])
 	for name, buf := range map[string][]byte{
-		"lost events": pbBytes(nil, respLostEvents, bad),
-		"source":      pbBytes(nil, respFlow, pbBytes(nil, flowSource, bad)),
-		"event type":  pbBytes(nil, respFlow, pbBytes(pbBytes(nil, flowSource, src), flowEventType, bad)),
-		"destination": flow(drop, flowDest, bad),
-		"policy":      flow(verdict, flowEgressBy, bad),
-		"IP":          flow(policyDrop("example.org", ""), flowIP, bad),
-		"L7":          flow(dns, flowL7, bad),
-		"DNS":         flow(dns, flowL7, pbBytes(pbVarint(nil, l7Type, 1), l7DNS, bad)),
+		"lost events":                pbBytes(nil, respLostEvents, bad),
+		"source":                     pbBytes(nil, respFlow, pbBytes(nil, flowSource, bad)),
+		"event type":                 pbBytes(nil, respFlow, pbBytes(pbBytes(nil, flowSource, src), flowEventType, bad)),
+		"destination":                flow(drop, flowDest, bad),
+		"destination after identity": flow(policyDrop("example.org", ""), flowDest, bad),
+		"policy after allow":         flow(allowed, flowEgressBy, bad),
+		"policy":                     flow(verdict, flowEgressBy, bad),
+		"IP":                         flow(policyDrop("example.org", ""), flowIP, bad),
+		"L7":                         flow(dns, flowL7, bad),
+		"DNS":                        flow(dns, flowL7, pbBytes(pbVarint(nil, l7Type, 1), l7DNS, bad)),
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := newUnlistedCounter([]string{"workspace"})
-			if err := observeFlow(buf, set, c); err == nil || !strings.Contains(err.Error(), name) {
+			field, _, _ := strings.Cut(name, " after ")
+			if err := observeFlow(buf, set, c); err == nil || !strings.Contains(err.Error(), field) {
 				t.Errorf("got %v, want a relay error naming %s", err, name)
 			}
 		})
+	}
+}
+
+func TestObserveFlowMergesDestinationFields(t *testing.T) {
+	set := &policySet{by: map[string]*egressPolicy{"workspace": compiled(t, policyJSON("1"))}}
+	for _, first := range []bool{true, false} {
+		tf := policyDrop("example.org", "")
+		tf.destLabel = ""
+		top, err := pbParse(tf.response())
+		if err != nil {
+			t.Fatal(err)
+		}
+		identity, metadata := pbString(nil, 4, "reserved:world"), pbVarint(nil, 1, 2)
+		if !first {
+			identity, metadata = metadata, identity
+		}
+		f := pbBytes(pbBytes(top[respFlow][0], 9, identity), 9, metadata)
+		c := newUnlistedCounter([]string{"workspace"})
+		if err := observeFlow(pbBytes(nil, respFlow, f), set, c); err != nil {
+			t.Fatal(err)
+		}
+		want := newUnlistedCounter([]string{"workspace"})
+		want.add("workspace", "connection", "example.org")
+		if metricsText(c) != metricsText(want) {
+			t.Errorf("identity first %t: got %s, want %s", first, metricsText(c), metricsText(want))
+		}
+	}
+}
+
+func TestRelayMessageMergesScalarAndRepeatedFields(t *testing.T) {
+	first := pbString(pbVarint(nil, 1, 1), endpointNS, "first")
+	last := pbString(pbVarint(nil, 1, 2), endpointNS, "last")
+	m := pbMsg{flowSource: {pbString(first, endpointLabels, "a"), pbString(last, endpointLabels, "b")}}
+	src, err := m.sub(flowSource, "source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.uint(1) != 2 || src.str(endpointNS) != "last" || strings.Join(src.strs(endpointLabels), ",") != "a,b" {
+		t.Errorf("wrong merged endpoint %v", src)
 	}
 }
 
@@ -386,7 +429,7 @@ func TestObserveFlowCountsWhatEnforcementWouldRefuse(t *testing.T) {
 		`via_maris_egress_lost_events_total{source="PERF_EVENT_RING_BUFFER"} 7`,
 		`via_maris_egress_lost_events_total{source="UNKNOWN_LOST_EVENT_SOURCE"} 4`,
 	} {
-		if !strings.Contains(out, want) {
+		if !strings.Contains(out, want+"\n") {
 			t.Errorf("metrics lack %s:\n%s", want, out)
 		}
 	}

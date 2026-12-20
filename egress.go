@@ -555,7 +555,7 @@ func pbParse(b []byte) (pbMsg, error) {
 
 func (m pbMsg) uint(num int) uint64 {
 	if v := m[num]; len(v) > 0 {
-		x, _ := binary.Uvarint(v[0])
+		x, _ := binary.Uvarint(v[len(v)-1])
 		return x
 	}
 	return 0
@@ -563,7 +563,7 @@ func (m pbMsg) uint(num int) uint64 {
 
 func (m pbMsg) str(num int) string {
 	if v := m[num]; len(v) > 0 {
-		return string(v[0])
+		return string(v[len(v)-1])
 	}
 	return ""
 }
@@ -577,14 +577,23 @@ func (m pbMsg) strs(num int) []string {
 }
 
 func (m pbMsg) sub(num int, name string) (pbMsg, error) {
-	if v := m[num]; len(v) > 0 {
-		s, err := pbParse(v[0])
+	// Protobuf merges repeated occurrences of a singular message. Parse each
+	// separately so a truncated field cannot consume bytes from its successor.
+	var merged pbMsg
+	for _, raw := range m[num] {
+		s, err := pbParse(raw)
 		if err != nil {
 			return nil, fmt.Errorf("relay %s: %w", name, err)
 		}
-		return s, nil
+		if merged == nil {
+			merged = s
+			continue
+		}
+		for field, values := range s {
+			merged[field] = append(merged[field], values...)
+		}
 	}
-	return nil, nil
+	return merged, nil
 }
 
 // Encoded by hand so the binary stays on the standard library. Field numbers
@@ -638,6 +647,7 @@ func unlistedConnection(f pbMsg) (bool, error) {
 		}
 		return false, nil
 	}
+	matched := false
 	for _, raw := range f[flowEgressBy] {
 		pm, err := pbParse(raw)
 		if err != nil {
@@ -645,11 +655,11 @@ func unlistedConnection(f pbMsg) (bool, error) {
 		}
 		for _, label := range pm.strs(policyLabels) {
 			if label == allowAnyEgress {
-				return true, nil
+				matched = true
 			}
 		}
 	}
-	return false, nil
+	return matched, nil
 }
 
 func observeFlow(buf []byte, set *policySet, c *unlistedCounter) error {
@@ -699,9 +709,9 @@ func observeFlow(buf []byte, set *policySet, c *unlistedCounter) error {
 		if set.isService(ip) {
 			return nil
 		}
-		dst := f.str(flowDestNames)
-		if dst == "" {
-			dst = ip
+		dst := ip
+		if names := f[flowDestNames]; len(names) > 0 && len(names[0]) > 0 {
+			dst = string(names[0])
 		}
 		if dst != "" {
 			c.add(ns, "connection", dst)
