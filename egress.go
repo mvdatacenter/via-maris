@@ -767,7 +767,7 @@ func followRelay(ctx context.Context, client *http.Client, relay string, namespa
 			return fmt.Errorf("relay stream: %w", err)
 		}
 		if err := observeFlow(buf, set, c); err != nil {
-			return err
+			return fmt.Errorf("%w. Check the Hubble Relay logs for %s and verify its GetFlows schema against Cilium v1.19.0", err, relay)
 		}
 	}
 }

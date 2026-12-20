@@ -701,7 +701,7 @@ func TestEgressObserveEndsOnARelayMessageItCannotRead(t *testing.T) {
 	relay := fakeRelay(t, got, [][]byte{dnsRequest("pypi.org.").response(), {0xff}})
 	cfg := &EgressConfig{Listen: ":0", Relay: relay, Policies: []PolicyRef{{"workspace", "workspace-egress"}}}
 	err := egressObserve(context.Background(), cfg, newFakeKube(t, k), h2cClient(), newUnlistedCounter([]string{"workspace"}))
-	if err == nil || !strings.Contains(err.Error(), "relay message") {
+	if err == nil || !strings.Contains(err.Error(), "relay message") || !strings.Contains(err.Error(), "Check the Hubble Relay logs for "+relay) {
 		t.Fatalf("observer ended with %v, want the unreadable message", err)
 	}
 }
