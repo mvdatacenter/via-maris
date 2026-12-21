@@ -223,7 +223,7 @@ func TestNPMPackumentLatestFollowsAPackageHold(t *testing.T) {
 	reg.packages["@vendor/cli"] = map[string]time.Duration{"1.0.0": 100 * day, "1.1.0": day}
 	reg.tags["@vendor/cli"] = map[string]string{"latest": "1.1.0"}
 	up := npmUpstream(reg.srv.URL)
-	up.PackageHolds = []PackageHold{{Package: "@vendor/cli*", Hold: Duration{0}, Reason: "current releases", Reviewed: "https://example.com/pr/4"}}
+	up.PackageHolds = []PackageHold{{Package: "@vendor/cli*", Hold: &Duration{0}, Reason: "current releases", Reviewed: "https://example.com/pr/4"}}
 	env := newTestEnv(t, up)
 	env.loadAdvisories()
 

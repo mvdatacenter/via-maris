@@ -126,10 +126,20 @@ func TestConfigRefusals(t *testing.T) {
 		{"package hold negative", func(c map[string]any) {
 			upstreamAt(c, 0)["packageHolds"] = []any{map[string]any{"package": "pkg", "hold": "-1h", "reason": "r", "reviewed": "https://example.com/pr/1"}}
 		}, "a hold of zero or more"},
+		{"package hold without a hold", func(c map[string]any) {
+			upstreamAt(c, 0)["packageHolds"] = []any{map[string]any{"package": "pkg", "reason": "r", "reviewed": "https://example.com/pr/1"}}
+		}, "a hold of zero or more"},
 		{"package hold repeated", func(c map[string]any) {
 			h := map[string]any{"package": "pkg", "hold": "0s", "reason": "r", "reviewed": "https://example.com/pr/1"}
 			upstreamAt(c, 0)["packageHolds"] = []any{h, h}
 		}, `package hold "pkg" is repeated`},
+		{"package hold repeated under another spelling", func(c map[string]any) {
+			up := upstreamAt(c, 1)
+			up["packageHolds"] = []any{
+				map[string]any{"package": "Some_Project", "hold": "0s", "reason": "r", "reviewed": "https://example.com/pr/1"},
+				map[string]any{"package": "some-project", "hold": "0s", "reason": "r", "reviewed": "https://example.com/pr/1"},
+			}
+		}, `package hold "some-project" is repeated`},
 		{"package hold prefix outside a scope", func(c map[string]any) {
 			upstreamAt(c, 0)["packageHolds"] = []any{map[string]any{"package": "react*", "hold": "0s", "reason": "r", "reviewed": "https://example.com/pr/1"}}
 		}, `package hold "react*" ends in "*" outside a namespace one publisher owns`},

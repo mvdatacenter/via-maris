@@ -53,10 +53,10 @@ type Exception struct {
 }
 
 type PackageHold struct {
-	Package  string   `json:"package"`
-	Hold     Duration `json:"hold"`
-	Reason   string   `json:"reason"`
-	Reviewed string   `json:"reviewed"`
+	Package  string    `json:"package"`
+	Hold     *Duration `json:"hold"`
+	Reason   string    `json:"reason"`
+	Reviewed string    `json:"reviewed"`
 }
 
 func (h PackageHold) matches(eco, pkg string) bool {
@@ -530,16 +530,17 @@ func (u *Upstream) validate(seen map[string]bool) error {
 	named := map[string]bool{}
 	for _, h := range u.PackageHolds {
 		name := strings.TrimSuffix(h.Package, "*")
-		if name == "" || strings.Contains(name, "*") || h.Reason == "" || h.Reviewed == "" || h.Hold.Duration < 0 {
+		if name == "" || strings.Contains(name, "*") || h.Reason == "" || h.Reviewed == "" || h.Hold == nil || h.Hold.Duration < 0 {
 			return fmt.Errorf("%s: a package hold needs a package (with \"*\" only at its end), a hold of zero or more, a reason and reviewed", where)
 		}
 		if name != h.Package && !ownedNamespace(u.Ecosystem, name) {
 			return fmt.Errorf("%s: package hold %q ends in \"*\" outside a namespace one publisher owns, so anyone could publish a name it matches; name an npm scope (@scope/) or a whole Maven group (group:), or list the package exactly", where, h.Package)
 		}
-		if named[h.Package] {
+		key := packageKey(u.Ecosystem, h.Package)
+		if named[key] {
 			return fmt.Errorf("%s: package hold %q is repeated", where, h.Package)
 		}
-		named[h.Package] = true
+		named[key] = true
 	}
 	switch u.Ecosystem {
 	case "PyPI":

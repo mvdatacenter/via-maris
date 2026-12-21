@@ -129,8 +129,8 @@ func TestCheckRefusesOnStaleAdvisories(t *testing.T) {
 func TestCheckPackageHolds(t *testing.T) {
 	up := npmUpstream("http://npm.invalid")
 	up.PackageHolds = []PackageHold{
-		{Package: "@vendor/cli*", Hold: Duration{0}, Reason: "the fleet runs current releases", Reviewed: "https://example.com/pr/4"},
-		{Package: "slow", Hold: Duration{30 * day}, Reason: "longer hold", Reviewed: "https://example.com/pr/5"},
+		{Package: "@vendor/cli*", Hold: &Duration{0}, Reason: "the fleet runs current releases", Reviewed: "https://example.com/pr/4"},
+		{Package: "slow", Hold: &Duration{30 * day}, Reason: "longer hold", Reviewed: "https://example.com/pr/5"},
 	}
 	env, cup := checkEnv(t, up, osvJSON("MAL-2", "npm", "@vendor/cli", []string{"1.0.1"}))
 	fresh := time.Now().Add(-time.Hour)
