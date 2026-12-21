@@ -155,6 +155,9 @@ func TestConfigRefusals(t *testing.T) {
 		{"package hold on apt", func(c map[string]any) {
 			upstreamAt(c, 3)["packageHolds"] = []any{map[string]any{"package": "curl", "hold": "0s", "reason": "r", "reviewed": "https://example.com/pr/1"}}
 		}, "takes no advisories, exceptions or package holds"},
+		{"package hold on files", func(c map[string]any) {
+			upstreamAt(c, 4)["packageHolds"] = []any{map[string]any{"package": "tool", "hold": "0s", "reason": "r", "reviewed": "https://example.com/pr/1"}}
+		}, "takes pinned files alone"},
 		{"pypi without files", func(c map[string]any) { delete(upstreamAt(c, 1), "files") }, "upstream pypi: files must be"},
 		{"go without sumdb", func(c map[string]any) { delete(upstreamAt(c, 2), "sumdb") }, "upstream go: sumdb must be"},
 		{"go index bound below poll", func(c map[string]any) { upstreamAt(c, 2)["indexMaxAge"] = "30s" }, "indexMaxAge must exceed"},

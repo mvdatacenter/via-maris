@@ -163,6 +163,32 @@ func TestCheckPackageHolds(t *testing.T) {
 	wantContains(t, vd.Reason, "inside the 720h0m0s release-age hold until "+old.Add(30*day).UTC().Format(time.RFC3339))
 }
 
+func TestHoldForFirstMatchingEntry(t *testing.T) {
+	up := npmUpstream("http://npm.invalid")
+	up.PackageHolds = []PackageHold{
+		{Package: "@vendor/cli*", Hold: &Duration{0}, Reason: "r", Reviewed: "https://example.com/pr/1"},
+		{Package: "@vendor/cli", Hold: &Duration{30 * day}, Reason: "r", Reviewed: "https://example.com/pr/2"},
+	}
+	for _, c := range []struct {
+		pkg   string
+		hold  time.Duration
+		entry string
+	}{
+		{"@vendor/cli", 0, "@vendor/cli*"},
+		{"@vendor/cli-linux-x64", 0, "@vendor/cli*"},
+		{"@vendor/other", up.Hold.Duration, ""},
+	} {
+		hold, ph := up.holdFor(c.pkg)
+		entry := ""
+		if ph != nil {
+			entry = ph.Package
+		}
+		if hold != c.hold || entry != c.entry {
+			t.Errorf("holdFor(%q) = %s from %q, want %s from %q", c.pkg, hold, entry, c.hold, c.entry)
+		}
+	}
+}
+
 func TestPackageHoldMatches(t *testing.T) {
 	for _, c := range []struct {
 		eco, pattern, pkg string
