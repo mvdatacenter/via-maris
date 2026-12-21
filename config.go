@@ -92,6 +92,18 @@ type Upstream struct {
 	Hosts         []string      `json:"hosts"`
 }
 
+func ownedNamespace(eco, prefix string) bool {
+	switch eco {
+	case "npm":
+		scope, _, ok := strings.Cut(prefix, "/")
+		return ok && len(scope) > 1 && strings.HasPrefix(scope, "@")
+	case "Maven":
+		group, _, ok := strings.Cut(prefix, ":")
+		return ok && group != ""
+	}
+	return false
+}
+
 func (u *Upstream) holdFor(pkg string) (time.Duration, *PackageHold) {
 	for i := range u.PackageHolds {
 		if u.PackageHolds[i].matches(u.Ecosystem, pkg) {
@@ -520,6 +532,9 @@ func (u *Upstream) validate(seen map[string]bool) error {
 		name := strings.TrimSuffix(h.Package, "*")
 		if name == "" || strings.Contains(name, "*") || h.Reason == "" || h.Reviewed == "" || h.Hold.Duration < 0 {
 			return fmt.Errorf("%s: a package hold needs a package (with \"*\" only at its end), a hold of zero or more, a reason and reviewed", where)
+		}
+		if name != h.Package && !ownedNamespace(u.Ecosystem, name) {
+			return fmt.Errorf("%s: package hold %q ends in \"*\" outside a namespace one publisher owns, so anyone could publish a name it matches; name an npm scope (@scope/) or a whole Maven group (group:), or list the package exactly", where, h.Package)
 		}
 		if named[h.Package] {
 			return fmt.Errorf("%s: package hold %q is repeated", where, h.Package)

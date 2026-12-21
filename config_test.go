@@ -130,6 +130,15 @@ func TestConfigRefusals(t *testing.T) {
 			h := map[string]any{"package": "pkg", "hold": "0s", "reason": "r", "reviewed": "https://example.com/pr/1"}
 			upstreamAt(c, 0)["packageHolds"] = []any{h, h}
 		}, `package hold "pkg" is repeated`},
+		{"package hold prefix outside a scope", func(c map[string]any) {
+			upstreamAt(c, 0)["packageHolds"] = []any{map[string]any{"package": "react*", "hold": "0s", "reason": "r", "reviewed": "https://example.com/pr/1"}}
+		}, `package hold "react*" ends in "*" outside a namespace one publisher owns`},
+		{"package hold prefix on a bare scope", func(c map[string]any) {
+			upstreamAt(c, 0)["packageHolds"] = []any{map[string]any{"package": "@*", "hold": "0s", "reason": "r", "reviewed": "https://example.com/pr/1"}}
+		}, `package hold "@*" ends in "*" outside a namespace one publisher owns`},
+		{"package hold prefix on pypi", func(c map[string]any) {
+			upstreamAt(c, 1)["packageHolds"] = []any{map[string]any{"package": "some-*", "hold": "0s", "reason": "r", "reviewed": "https://example.com/pr/1"}}
+		}, `package hold "some-*" ends in "*" outside a namespace one publisher owns`},
 		{"package hold on go", func(c map[string]any) {
 			upstreamAt(c, 2)["packageHolds"] = []any{map[string]any{"package": "example.com/m", "hold": "0s", "reason": "r", "reviewed": "https://example.com/pr/1"}}
 		}, "a Go upstream takes no package holds"},
@@ -175,5 +184,27 @@ func TestConfigRefusals(t *testing.T) {
 				t.Errorf("err %v, want it to contain %q", err, c.want)
 			}
 		})
+	}
+}
+
+func TestOwnedNamespace(t *testing.T) {
+	for _, c := range []struct {
+		eco, prefix string
+		want        bool
+	}{
+		{"npm", "@anthropic-ai/claude-code", true},
+		{"npm", "@anthropic-ai/", true},
+		{"npm", "@/x", false},
+		{"npm", "@anthropic-ai", false},
+		{"npm", "react", false},
+		{"Maven", "com.example:lib", true},
+		{"Maven", "com.example:", true},
+		{"Maven", ":lib", false},
+		{"Maven", "com.example", false},
+		{"PyPI", "some-", false},
+	} {
+		if got := ownedNamespace(c.eco, c.prefix); got != c.want {
+			t.Errorf("ownedNamespace(%s, %q) = %v, want %v", c.eco, c.prefix, got, c.want)
+		}
 	}
 }
