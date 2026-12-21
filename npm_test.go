@@ -218,6 +218,31 @@ func TestNPMPackumentMarksRefusedVersionsAndMovesTagsWithinTheirLine(t *testing.
 	}
 }
 
+func TestNPMPackumentLatestFollowsAPackageHold(t *testing.T) {
+	reg := newFakeNPM(t)
+	reg.packages["@vendor/cli"] = map[string]time.Duration{"1.0.0": 100 * day, "1.1.0": day}
+	reg.tags["@vendor/cli"] = map[string]string{"latest": "1.1.0"}
+	up := npmUpstream(reg.srv.URL)
+	up.PackageHolds = []PackageHold{{Package: "@vendor/cli*", Hold: Duration{0}, Reason: "current releases", Reviewed: "https://example.com/pr/4"}}
+	env := newTestEnv(t, up)
+	env.loadAdvisories()
+
+	status, body := env.get("/npm/" + url.PathEscape("@vendor/cli"))
+	if status != http.StatusOK {
+		t.Fatalf("status %d: %s", status, body)
+	}
+	var doc struct {
+		Tags     map[string]string `json:"dist-tags"`
+		Versions map[string]struct{ Deprecated string }
+	}
+	if err := json.Unmarshal([]byte(body), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Tags["latest"] != "1.1.0" || doc.Versions["1.1.0"].Deprecated != "" {
+		t.Errorf("dist-tags %v, 1.1.0 deprecated %q; want latest 1.1.0 served", doc.Tags, doc.Versions["1.1.0"].Deprecated)
+	}
+}
+
 func TestNPMRefusesWhatItCannotCheck(t *testing.T) {
 	reg := newFakeNPM(t)
 	reg.packages["left-pad"] = map[string]time.Duration{"1.3.0": 1000 * day, "0.0.1": -1}

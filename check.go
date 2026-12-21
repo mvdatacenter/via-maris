@@ -58,11 +58,15 @@ func (g *gateway) check(up *Upstream, pkg, version string, published time.Time) 
 	if published.IsZero() {
 		return verdict{Served: false, Reason: "the upstream gives no publication time"}
 	}
-	if now.Sub(published) >= up.Hold.Duration {
+	hold, ph := up.holdFor(pkg)
+	if age := now.Sub(published); age >= hold {
+		if ph != nil && age < up.Hold.Duration {
+			return verdict{Served: true, Reason: fmt.Sprintf("package hold of %s for %s reviewed in %s: %s", hold, ph.Package, ph.Reviewed, ph.Reason)}
+		}
 		return verdict{Served: true}
 	}
 	held := fmt.Sprintf("published %s, inside the %s release-age hold until %s",
-		published.UTC().Format(time.RFC3339), up.Hold.Duration, published.Add(up.Hold.Duration).UTC().Format(time.RFC3339))
+		published.UTC().Format(time.RFC3339), hold, published.Add(hold).UTC().Format(time.RFC3339))
 	adv, inUse, named := g.fixFor(up.Ecosystem, pkg, version)
 	if !named {
 		return verdict{Served: false, Reason: held}

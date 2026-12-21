@@ -117,6 +117,25 @@ func TestConfigRefusals(t *testing.T) {
 		{"exception without expiry", func(c map[string]any) {
 			delete(upstreamAt(c, 0)["exceptions"].([]any)[0].(map[string]any), "expires")
 		}, "an exception needs package, version, reason, reviewed and expires"},
+		{"package hold without review", func(c map[string]any) {
+			upstreamAt(c, 0)["packageHolds"] = []any{map[string]any{"package": "pkg*", "hold": "0s", "reason": "current releases"}}
+		}, "a package hold needs a package"},
+		{"package hold with an inner star", func(c map[string]any) {
+			upstreamAt(c, 0)["packageHolds"] = []any{map[string]any{"package": "p*g", "hold": "0s", "reason": "r", "reviewed": "https://example.com/pr/1"}}
+		}, "a package hold needs a package"},
+		{"package hold negative", func(c map[string]any) {
+			upstreamAt(c, 0)["packageHolds"] = []any{map[string]any{"package": "pkg", "hold": "-1h", "reason": "r", "reviewed": "https://example.com/pr/1"}}
+		}, "a hold of zero or more"},
+		{"package hold repeated", func(c map[string]any) {
+			h := map[string]any{"package": "pkg", "hold": "0s", "reason": "r", "reviewed": "https://example.com/pr/1"}
+			upstreamAt(c, 0)["packageHolds"] = []any{h, h}
+		}, `package hold "pkg" is repeated`},
+		{"package hold on go", func(c map[string]any) {
+			upstreamAt(c, 2)["packageHolds"] = []any{map[string]any{"package": "example.com/m", "hold": "0s", "reason": "r", "reviewed": "https://example.com/pr/1"}}
+		}, "a Go upstream takes no package holds"},
+		{"package hold on apt", func(c map[string]any) {
+			upstreamAt(c, 3)["packageHolds"] = []any{map[string]any{"package": "curl", "hold": "0s", "reason": "r", "reviewed": "https://example.com/pr/1"}}
+		}, "takes no advisories, exceptions or package holds"},
 		{"pypi without files", func(c map[string]any) { delete(upstreamAt(c, 1), "files") }, "upstream pypi: files must be"},
 		{"go without sumdb", func(c map[string]any) { delete(upstreamAt(c, 2), "sumdb") }, "upstream go: sumdb must be"},
 		{"go index bound below poll", func(c map[string]any) { upstreamAt(c, 2)["indexMaxAge"] = "30s" }, "indexMaxAge must exceed"},

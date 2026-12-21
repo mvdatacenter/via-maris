@@ -125,3 +125,58 @@ func TestCheckRefusesOnStaleAdvisories(t *testing.T) {
 		t.Errorf("notReady %v", got)
 	}
 }
+
+func TestCheckPackageHolds(t *testing.T) {
+	up := npmUpstream("http://npm.invalid")
+	up.PackageHolds = []PackageHold{
+		{Package: "@vendor/cli*", Hold: Duration{0}, Reason: "the fleet runs current releases", Reviewed: "https://example.com/pr/4"},
+		{Package: "slow", Hold: Duration{30 * day}, Reason: "longer hold", Reviewed: "https://example.com/pr/5"},
+	}
+	env, cup := checkEnv(t, up, osvJSON("MAL-2", "npm", "@vendor/cli", []string{"1.0.1"}))
+	fresh := time.Now().Add(-time.Hour)
+
+	for _, pkg := range []string{"@vendor/cli", "@vendor/cli-darwin-arm64"} {
+		vd := env.g.check(cup, pkg, "1.0.0", fresh)
+		if !vd.Served {
+			t.Errorf("%s inside the upstream hold but past its package hold was refused: %q", pkg, vd.Reason)
+			continue
+		}
+		wantContains(t, vd.Reason, "package hold of 0s for @vendor/cli* reviewed in https://example.com/pr/4", "the fleet runs current releases")
+	}
+	if vd := env.g.check(cup, "@vendor/cli", "1.0.0", time.Now().Add(-8*day)); !vd.Served || vd.Reason != "" {
+		t.Errorf("a version past the upstream hold as well: %+v, want served with no package hold reason", vd)
+	}
+	if vd := env.g.check(cup, "@vendor/other", "1.0.0", fresh); vd.Served {
+		t.Error("a package the hold does not name skipped the upstream hold")
+	}
+	if vd := env.g.check(cup, "@vendor/cli", "1.0.1", fresh); vd.Served || vd.Reason != "listed as malicious by MAL-2" {
+		t.Errorf("a malicious version of a package-held package: %+v", vd)
+	}
+	if vd := env.g.check(cup, "@vendor/cli", "1.0.0", time.Time{}); vd.Served {
+		t.Error("a version with no publication time was served under a zero package hold")
+	}
+	old := time.Now().Add(-10 * day)
+	vd := env.g.check(cup, "slow", "1.0.0", old)
+	if vd.Served {
+		t.Fatal("a version past the upstream hold but inside a longer package hold was served")
+	}
+	wantContains(t, vd.Reason, "inside the 720h0m0s release-age hold until "+old.Add(30*day).UTC().Format(time.RFC3339))
+}
+
+func TestPackageHoldMatches(t *testing.T) {
+	for _, c := range []struct {
+		eco, pattern, pkg string
+		want              bool
+	}{
+		{"npm", "@anthropic-ai/claude-code*", "@anthropic-ai/claude-code", true},
+		{"npm", "@anthropic-ai/claude-code*", "@anthropic-ai/claude-code-linux-x64-musl", true},
+		{"npm", "@anthropic-ai/claude-code*", "@anthropic-ai/sdk", false},
+		{"npm", "@anthropic-ai/claude-code", "@anthropic-ai/claude-code-darwin-arm64", false},
+		{"PyPI", "Some_Project", "some-project", true},
+		{"PyPI", "some-*", "Some_Other", true},
+	} {
+		if got := (PackageHold{Package: c.pattern}).matches(c.eco, c.pkg); got != c.want {
+			t.Errorf("%s %q matches %q = %v, want %v", c.eco, c.pattern, c.pkg, got, c.want)
+		}
+	}
+}
