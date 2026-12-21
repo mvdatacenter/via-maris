@@ -129,7 +129,7 @@ func TestCheckRefusesOnStaleAdvisories(t *testing.T) {
 func TestCheckPackageHolds(t *testing.T) {
 	up := npmUpstream("http://npm.invalid")
 	up.PackageHolds = []PackageHold{
-		{Package: "@vendor/cli*", Hold: &Duration{0}, Reason: "the fleet runs current releases", Reviewed: "https://example.com/pr/4"},
+		{Package: "@vendor/cli*", Hold: &Duration{0}, Reason: "tracks current releases", Reviewed: "https://example.com/pr/4"},
 		{Package: "slow", Hold: &Duration{30 * day}, Reason: "longer hold", Reviewed: "https://example.com/pr/5"},
 	}
 	env, cup := checkEnv(t, up, osvJSON("MAL-2", "npm", "@vendor/cli", []string{"1.0.1"}))
@@ -141,7 +141,7 @@ func TestCheckPackageHolds(t *testing.T) {
 			t.Errorf("%s inside the upstream hold but past its package hold was refused: %q", pkg, vd.Reason)
 			continue
 		}
-		wantContains(t, vd.Reason, "package hold of 0s for @vendor/cli* reviewed in https://example.com/pr/4", "the fleet runs current releases")
+		wantContains(t, vd.Reason, "package hold of 0s for @vendor/cli* reviewed in https://example.com/pr/4", "tracks current releases")
 	}
 	if vd := env.g.check(cup, "@vendor/cli", "1.0.0", time.Now().Add(-8*day)); !vd.Served || vd.Reason != "" {
 		t.Errorf("a version past the upstream hold as well: %+v, want served with no package hold reason", vd)
