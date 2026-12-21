@@ -52,6 +52,20 @@ type Exception struct {
 	Expires  Date   `json:"expires"`
 }
 
+type PackageHold struct {
+	Package  string    `json:"package"`
+	Hold     *Duration `json:"hold"`
+	Reason   string    `json:"reason"`
+	Reviewed string    `json:"reviewed"`
+}
+
+func (h PackageHold) matches(eco, pkg string) bool {
+	if prefix, ok := strings.CutSuffix(h.Package, "*"); ok {
+		return strings.HasPrefix(packageKey(eco, pkg), packageKey(eco, prefix))
+	}
+	return packageKey(eco, h.Package) == packageKey(eco, pkg)
+}
+
 type PinnedFile struct {
 	Name          string `json:"name"`
 	URL           string `json:"url"`
@@ -60,21 +74,43 @@ type PinnedFile struct {
 }
 
 type Upstream struct {
-	Name          string       `json:"name"`
-	Ecosystem     string       `json:"ecosystem"`
-	URL           string       `json:"url"`
-	Files         string       `json:"files"`
-	Index         string       `json:"index"`
-	SumDB         string       `json:"sumdb"`
-	IndexPoll     Duration     `json:"indexPoll"`
-	IndexMaxAge   Duration     `json:"indexMaxAge"`
-	IndexSnapshot string       `json:"indexSnapshot"`
-	Hold          Duration     `json:"hold"`
-	Advisories    string       `json:"advisories"`
-	Exceptions    []Exception  `json:"exceptions"`
-	Pinned        []PinnedFile `json:"pinned"`
-	Held          string       `json:"held"`
-	Hosts         []string     `json:"hosts"`
+	Name          string        `json:"name"`
+	Ecosystem     string        `json:"ecosystem"`
+	URL           string        `json:"url"`
+	Files         string        `json:"files"`
+	Index         string        `json:"index"`
+	SumDB         string        `json:"sumdb"`
+	IndexPoll     Duration      `json:"indexPoll"`
+	IndexMaxAge   Duration      `json:"indexMaxAge"`
+	IndexSnapshot string        `json:"indexSnapshot"`
+	Hold          Duration      `json:"hold"`
+	Advisories    string        `json:"advisories"`
+	Exceptions    []Exception   `json:"exceptions"`
+	PackageHolds  []PackageHold `json:"packageHolds"`
+	Pinned        []PinnedFile  `json:"pinned"`
+	Held          string        `json:"held"`
+	Hosts         []string      `json:"hosts"`
+}
+
+func ownedNamespace(eco, prefix string) bool {
+	switch eco {
+	case "npm":
+		scope, _, ok := strings.Cut(prefix, "/")
+		return ok && len(scope) > 1 && strings.HasPrefix(scope, "@")
+	case "Maven":
+		group, _, ok := strings.Cut(prefix, ":")
+		return ok && group != ""
+	}
+	return false
+}
+
+func (u *Upstream) holdFor(pkg string) (time.Duration, *PackageHold) {
+	for i := range u.PackageHolds {
+		if u.PackageHolds[i].matches(u.Ecosystem, pkg) {
+			return u.PackageHolds[i].Hold.Duration, &u.PackageHolds[i]
+		}
+	}
+	return u.Hold.Duration, nil
 }
 
 func (u *Upstream) checked() bool {
@@ -435,7 +471,7 @@ func (u *Upstream) validate(seen map[string]bool) error {
 		seen["host "+h] = true
 	}
 	if u.Ecosystem == "files" {
-		if u.URL != "" || u.Hold.Duration != 0 || u.Advisories != "" || len(u.Exceptions) > 0 {
+		if u.URL != "" || u.Hold.Duration != 0 || u.Advisories != "" || len(u.Exceptions) > 0 || len(u.PackageHolds) > 0 {
 			return fmt.Errorf("%s: a files upstream takes pinned files alone", where)
 		}
 		if u.Held != "" && !filepath.IsAbs(u.Held) {
@@ -475,8 +511,8 @@ func (u *Upstream) validate(seen map[string]bool) error {
 		return fmt.Errorf("%s: only a files upstream pins files", where)
 	}
 	if u.Ecosystem == "apt" {
-		if u.Advisories != "" || len(u.Exceptions) > 0 {
-			return fmt.Errorf("%s: an apt upstream is held by its snapshot date alone, and takes no advisories or exceptions", where)
+		if u.Advisories != "" || len(u.Exceptions) > 0 || len(u.PackageHolds) > 0 {
+			return fmt.Errorf("%s: an apt upstream is held by its snapshot date alone, and takes no advisories, exceptions or package holds", where)
 		}
 		return nil
 	}
@@ -487,6 +523,24 @@ func (u *Upstream) validate(seen map[string]bool) error {
 		if e.Package == "" || e.Version == "" || e.Reason == "" || e.Reviewed == "" || e.Expires.IsZero() {
 			return fmt.Errorf("%s: an exception needs package, version, reason, reviewed and expires", where)
 		}
+	}
+	if len(u.PackageHolds) > 0 && u.Ecosystem == "Go" {
+		return fmt.Errorf("%s: a Go upstream takes no package holds", where)
+	}
+	named := map[string]bool{}
+	for _, h := range u.PackageHolds {
+		name := strings.TrimSuffix(h.Package, "*")
+		if name == "" || strings.Contains(name, "*") || h.Reason == "" || h.Reviewed == "" || h.Hold == nil || h.Hold.Duration < 0 {
+			return fmt.Errorf("%s: a package hold needs a package (with \"*\" only at its end), a hold of zero or more, a reason and reviewed", where)
+		}
+		if name != h.Package && !ownedNamespace(u.Ecosystem, name) {
+			return fmt.Errorf("%s: package hold %q ends in \"*\" outside a namespace one publisher owns, so anyone could publish a name it matches; name an npm scope (@scope/) or a whole Maven group (group:), or list the package exactly", where, h.Package)
+		}
+		key := packageKey(u.Ecosystem, h.Package)
+		if named[key] {
+			return fmt.Errorf("%s: package hold %q is repeated", where, h.Package)
+		}
+		named[key] = true
 	}
 	switch u.Ecosystem {
 	case "PyPI":

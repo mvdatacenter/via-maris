@@ -117,6 +117,47 @@ func TestConfigRefusals(t *testing.T) {
 		{"exception without expiry", func(c map[string]any) {
 			delete(upstreamAt(c, 0)["exceptions"].([]any)[0].(map[string]any), "expires")
 		}, "an exception needs package, version, reason, reviewed and expires"},
+		{"package hold without review", func(c map[string]any) {
+			upstreamAt(c, 0)["packageHolds"] = []any{map[string]any{"package": "pkg*", "hold": "0s", "reason": "current releases"}}
+		}, "a package hold needs a package"},
+		{"package hold with an inner star", func(c map[string]any) {
+			upstreamAt(c, 0)["packageHolds"] = []any{map[string]any{"package": "p*g", "hold": "0s", "reason": "r", "reviewed": "https://example.com/pr/1"}}
+		}, "a package hold needs a package"},
+		{"package hold negative", func(c map[string]any) {
+			upstreamAt(c, 0)["packageHolds"] = []any{map[string]any{"package": "pkg", "hold": "-1h", "reason": "r", "reviewed": "https://example.com/pr/1"}}
+		}, "a hold of zero or more"},
+		{"package hold without a hold", func(c map[string]any) {
+			upstreamAt(c, 0)["packageHolds"] = []any{map[string]any{"package": "pkg", "reason": "r", "reviewed": "https://example.com/pr/1"}}
+		}, "a hold of zero or more"},
+		{"package hold repeated", func(c map[string]any) {
+			h := map[string]any{"package": "pkg", "hold": "0s", "reason": "r", "reviewed": "https://example.com/pr/1"}
+			upstreamAt(c, 0)["packageHolds"] = []any{h, h}
+		}, `package hold "pkg" is repeated`},
+		{"package hold repeated under another spelling", func(c map[string]any) {
+			up := upstreamAt(c, 1)
+			up["packageHolds"] = []any{
+				map[string]any{"package": "Some_Project", "hold": "0s", "reason": "r", "reviewed": "https://example.com/pr/1"},
+				map[string]any{"package": "some-project", "hold": "0s", "reason": "r", "reviewed": "https://example.com/pr/1"},
+			}
+		}, `package hold "some-project" is repeated`},
+		{"package hold prefix outside a scope", func(c map[string]any) {
+			upstreamAt(c, 0)["packageHolds"] = []any{map[string]any{"package": "react*", "hold": "0s", "reason": "r", "reviewed": "https://example.com/pr/1"}}
+		}, `package hold "react*" ends in "*" outside a namespace one publisher owns`},
+		{"package hold prefix on a bare scope", func(c map[string]any) {
+			upstreamAt(c, 0)["packageHolds"] = []any{map[string]any{"package": "@*", "hold": "0s", "reason": "r", "reviewed": "https://example.com/pr/1"}}
+		}, `package hold "@*" ends in "*" outside a namespace one publisher owns`},
+		{"package hold prefix on pypi", func(c map[string]any) {
+			upstreamAt(c, 1)["packageHolds"] = []any{map[string]any{"package": "some-*", "hold": "0s", "reason": "r", "reviewed": "https://example.com/pr/1"}}
+		}, `package hold "some-*" ends in "*" outside a namespace one publisher owns`},
+		{"package hold on go", func(c map[string]any) {
+			upstreamAt(c, 2)["packageHolds"] = []any{map[string]any{"package": "example.com/m", "hold": "0s", "reason": "r", "reviewed": "https://example.com/pr/1"}}
+		}, "a Go upstream takes no package holds"},
+		{"package hold on apt", func(c map[string]any) {
+			upstreamAt(c, 3)["packageHolds"] = []any{map[string]any{"package": "curl", "hold": "0s", "reason": "r", "reviewed": "https://example.com/pr/1"}}
+		}, "takes no advisories, exceptions or package holds"},
+		{"package hold on files", func(c map[string]any) {
+			upstreamAt(c, 4)["packageHolds"] = []any{map[string]any{"package": "tool", "hold": "0s", "reason": "r", "reviewed": "https://example.com/pr/1"}}
+		}, "takes pinned files alone"},
 		{"pypi without files", func(c map[string]any) { delete(upstreamAt(c, 1), "files") }, "upstream pypi: files must be"},
 		{"go without sumdb", func(c map[string]any) { delete(upstreamAt(c, 2), "sumdb") }, "upstream go: sumdb must be"},
 		{"go index bound below poll", func(c map[string]any) { upstreamAt(c, 2)["indexMaxAge"] = "30s" }, "indexMaxAge must exceed"},
@@ -156,5 +197,27 @@ func TestConfigRefusals(t *testing.T) {
 				t.Errorf("err %v, want it to contain %q", err, c.want)
 			}
 		})
+	}
+}
+
+func TestOwnedNamespace(t *testing.T) {
+	for _, c := range []struct {
+		eco, prefix string
+		want        bool
+	}{
+		{"npm", "@anthropic-ai/claude-code", true},
+		{"npm", "@anthropic-ai/", true},
+		{"npm", "@/x", false},
+		{"npm", "@anthropic-ai", false},
+		{"npm", "react", false},
+		{"Maven", "com.example:lib", true},
+		{"Maven", "com.example:", true},
+		{"Maven", ":lib", false},
+		{"Maven", "com.example", false},
+		{"PyPI", "some-", false},
+	} {
+		if got := ownedNamespace(c.eco, c.prefix); got != c.want {
+			t.Errorf("ownedNamespace(%s, %q) = %v, want %v", c.eco, c.prefix, got, c.want)
+		}
 	}
 }
