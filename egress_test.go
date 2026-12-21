@@ -193,6 +193,9 @@ type testFlow struct {
 	dnsType   uint64
 	destName  string
 	destIP    string
+	destLabel string
+	verdict   uint64
+	reason    uint64
 	allowedBy [][]string
 }
 
@@ -202,6 +205,13 @@ func (tf testFlow) response() []byte {
 		src = pbString(src, endpointLabels, l)
 	}
 	f := pbBytes(nil, flowSource, src)
+	if tf.destLabel != "" {
+		f = pbBytes(f, 9, pbString(nil, 4, tf.destLabel))
+	}
+	if tf.verdict != 0 {
+		f = pbVarint(f, 2, tf.verdict)
+		f = pbVarint(f, 25, tf.reason)
+	}
 	f = pbBytes(f, flowEventType, pbVarint(nil, eventTypeType, tf.eventType))
 	if tf.direction != 0 {
 		f = pbVarint(f, flowDirection, tf.direction)
@@ -239,6 +249,134 @@ func dnsRequest(q string) testFlow {
 
 func policyVerdict(dst, ip string, allowedBy ...[]string) testFlow {
 	return testFlow{ns: "workspace", labels: workspacePod, eventType: 5, direction: 2, destName: dst, destIP: ip, allowedBy: allowedBy}
+}
+
+func policyDrop(dst, ip string) testFlow {
+	tf := policyVerdict(dst, ip)
+	tf.verdict, tf.reason = 2, 133 // DROPPED, POLICY_DENIED in Cilium v1.19.0 flow.proto
+	tf.destLabel = "reserved:world"
+	return tf
+}
+
+func TestObserveFlowCountsExternalPolicyDrops(t *testing.T) {
+	set := &policySet{
+		by:       map[string]*egressPolicy{"workspace": compiled(t, policyJSON("1"))},
+		services: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")},
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*testFlow)
+		want string
+	}{
+		{"default deny", func(f *testFlow) {}, "example.org"},
+		{"explicit deny", func(f *testFlow) { f.reason = 181 }, "example.org"},
+		{"IPv4", func(f *testFlow) { f.destLabel = "reserved:world-ipv4" }, "example.org"},
+		{"IPv6 without DNS", func(f *testFlow) {
+			f.destLabel, f.destIP, f.destName = "reserved:world-ipv6", "2001:db8::1", ""
+		}, "2001:db8::1"},
+		{"another pod", func(f *testFlow) { f.labels = nil }, ""},
+		{"ingress", func(f *testFlow) { f.direction = 1 }, ""},
+		{"drop notification", func(f *testFlow) { f.eventType = 1 }, ""},
+		{"audit", func(f *testFlow) { f.verdict = 4 }, ""},
+		{"invalid packet", func(f *testFlow) { f.reason = 134 }, ""},
+		{"cluster", func(f *testFlow) { f.destLabel = "reserved:host" }, ""},
+		{"no identity", func(f *testFlow) { f.destLabel = "" }, ""},
+		{"no destination", func(f *testFlow) { f.destName, f.destIP = "", "" }, ""},
+		{"service", func(f *testFlow) { f.destIP = "10.96.0.1" }, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tf := policyDrop("example.org", "192.0.2.1")
+			tc.edit(&tf)
+			c := newUnlistedCounter([]string{"workspace"})
+			if err := observeFlow(tf.response(), set, c); err != nil {
+				t.Fatal(err)
+			}
+			want := newUnlistedCounter([]string{"workspace"})
+			if tc.want != "" {
+				want.add("workspace", "connection", tc.want)
+			}
+			if metricsText(c) != metricsText(want) {
+				t.Errorf("got %s, want %s", metricsText(c), metricsText(want))
+			}
+		})
+	}
+}
+
+func TestObserveFlowRejectsMalformedNestedMessages(t *testing.T) {
+	set := &policySet{by: map[string]*egressPolicy{"workspace": compiled(t, policyJSON("1"))}}
+	bad := []byte{0xff}
+	flow := func(tf testFlow, field int, data []byte) []byte {
+		top, err := pbParse(tf.response())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pbBytes(nil, respFlow, pbBytes(top[respFlow][0], field, data))
+	}
+	drop := policyDrop("example.org", "")
+	drop.destLabel = ""
+	verdict := policyVerdict("example.org", "")
+	allowed := policyVerdict("example.org", "", []string{allowAnyEgress})
+	dns := dnsRequest("")
+	src := pbString(pbString(nil, endpointNS, "workspace"), endpointLabels, workspacePod[0])
+	for name, buf := range map[string][]byte{
+		"lost events":                pbBytes(nil, respLostEvents, bad),
+		"source":                     pbBytes(nil, respFlow, pbBytes(nil, flowSource, bad)),
+		"event type":                 pbBytes(nil, respFlow, pbBytes(pbBytes(nil, flowSource, src), flowEventType, bad)),
+		"destination":                flow(drop, flowDest, bad),
+		"destination after identity": flow(policyDrop("example.org", ""), flowDest, bad),
+		"policy after allow":         flow(allowed, flowEgressBy, bad),
+		"policy":                     flow(verdict, flowEgressBy, bad),
+		"IP":                         flow(policyDrop("example.org", ""), flowIP, bad),
+		"L7":                         flow(dns, flowL7, bad),
+		"DNS":                        flow(dns, flowL7, pbBytes(pbVarint(nil, l7Type, 1), l7DNS, bad)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newUnlistedCounter([]string{"workspace"})
+			field, _, _ := strings.Cut(name, " after ")
+			if err := observeFlow(buf, set, c); err == nil || !strings.Contains(err.Error(), field) {
+				t.Errorf("got %v, want a relay error naming %s", err, name)
+			}
+		})
+	}
+}
+
+func TestObserveFlowMergesDestinationFields(t *testing.T) {
+	set := &policySet{by: map[string]*egressPolicy{"workspace": compiled(t, policyJSON("1"))}}
+	for _, first := range []bool{true, false} {
+		tf := policyDrop("example.org", "")
+		tf.destLabel = ""
+		top, err := pbParse(tf.response())
+		if err != nil {
+			t.Fatal(err)
+		}
+		identity, metadata := pbString(nil, 4, "reserved:world"), pbVarint(nil, 1, 2)
+		if !first {
+			identity, metadata = metadata, identity
+		}
+		f := pbBytes(pbBytes(top[respFlow][0], 9, identity), 9, metadata)
+		c := newUnlistedCounter([]string{"workspace"})
+		if err := observeFlow(pbBytes(nil, respFlow, f), set, c); err != nil {
+			t.Fatal(err)
+		}
+		want := newUnlistedCounter([]string{"workspace"})
+		want.add("workspace", "connection", "example.org")
+		if metricsText(c) != metricsText(want) {
+			t.Errorf("identity first %t: got %s, want %s", first, metricsText(c), metricsText(want))
+		}
+	}
+}
+
+func TestRelayMessageMergesScalarAndRepeatedFields(t *testing.T) {
+	first := pbString(pbVarint(nil, 1, 1), endpointNS, "first")
+	last := pbString(pbVarint(nil, 1, 2), endpointNS, "last")
+	m := pbMsg{flowSource: {pbString(first, endpointLabels, "a"), pbString(last, endpointLabels, "b")}}
+	src, err := m.sub(flowSource, "source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.uint(1) != 2 || src.str(endpointNS) != "last" || strings.Join(src.strs(endpointLabels), ",") != "a,b" {
+		t.Errorf("wrong merged endpoint %v", src)
+	}
 }
 
 func TestObserveFlowCountsWhatEnforcementWouldRefuse(t *testing.T) {
@@ -291,7 +429,7 @@ func TestObserveFlowCountsWhatEnforcementWouldRefuse(t *testing.T) {
 		`via_maris_egress_lost_events_total{source="PERF_EVENT_RING_BUFFER"} 7`,
 		`via_maris_egress_lost_events_total{source="UNKNOWN_LOST_EVENT_SOURCE"} 4`,
 	} {
-		if !strings.Contains(out, want) {
+		if !strings.Contains(out, want+"\n") {
 			t.Errorf("metrics lack %s:\n%s", want, out)
 		}
 	}
@@ -301,24 +439,36 @@ func TestObserveFlowCountsWhatEnforcementWouldRefuse(t *testing.T) {
 }
 
 func TestFlowsRequestFiltersEachNamespace(t *testing.T) {
-	req, err := pbParse(flowsRequest([]string{"arc-runners", "workspace"}))
+	namespaces := []string{"arc-runners", "workspace"}
+	checkFlowsRequest(t, flowsRequest(namespaces), namespaces)
+}
+
+func checkFlowsRequest(t *testing.T, body []byte, namespaces []string) {
+	t.Helper()
+	req, err := pbParse(body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if req.uint(3) != 1 {
-		t.Error("follow is not set")
+	if len(req) != 2 || len(req[3]) != 1 || req.uint(3) != 1 {
+		t.Errorf("want only follow and whitelist in request, got %v", req)
 	}
-	if len(req[6]) != 2 {
+	if len(req[6]) != len(namespaces) {
 		t.Fatalf("%d whitelist filters, want one per namespace", len(req[6]))
 	}
-	for i, ns := range []string{"arc-runners", "workspace"} {
-		ff, _ := pbParse(req[6][i])
+	for i, ns := range namespaces {
+		ff, err := pbParse(req[6][i])
+		if err != nil || len(ff) != 2 || len(ff[2]) != 1 {
+			t.Fatalf("filter %d must select only source pod and event types, got %v (%v)", i, ff, err)
+		}
 		if got := ff.str(2); got != ns+"/" {
 			t.Errorf("filter %d source_pod %q", i, got)
 		}
 		var types []uint64
 		for _, et := range ff[6] {
-			m, _ := pbParse(et)
+			m, err := pbParse(et)
+			if err != nil || len(m) != 1 || len(m[1]) != 1 {
+				t.Fatalf("filter %d event type %v (%v)", i, m, err)
+			}
 			types = append(types, m.uint(1))
 		}
 		if fmt.Sprint(types) != "[5 129]" {
@@ -513,6 +663,7 @@ func TestEgressObserveCountsUntilTheRelayStreamEnds(t *testing.T) {
 		dnsRequest("github.com.").response(),
 		policyVerdict("pypi.org", "151.101.0.223", []string{allowAnyEgress}).response(),
 		policyVerdict("prometheus.prometheus.svc.cluster.local", "10.105.51.215", []string{allowAnyEgress}).response(),
+		policyDrop("", "192.0.2.1").response(),
 		lostEvents(3, 2),
 	})
 	cfg := &EgressConfig{Listen: ":0", Relay: relay, ServiceCIDRs: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}}
@@ -523,17 +674,19 @@ func TestEgressObserveCountsUntilTheRelayStreamEnds(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), `grpc-status "14" relay going away`) {
 		t.Fatalf("observer ended with %v, want the relay's status", err)
 	}
-	req, _ := pbParse((<-got)[5:])
-	if len(req[6]) != 1 {
-		t.Errorf("request filters %d namespaces", len(req[6]))
+	frame := <-got
+	if len(frame) < 5 || frame[0] != 0 || int(binary.BigEndian.Uint32(frame[1:])) != len(frame)-5 {
+		t.Fatalf("bad GetFlows frame %x", frame)
 	}
+	checkFlowsRequest(t, frame[5:], []string{"workspace"})
 	out := metricsText(c)
 	for _, want := range []string{
-		`{policy_namespace="workspace",kind="dns",destination="pypi.org."} 1`,
-		`{policy_namespace="workspace",kind="connection",destination="pypi.org"} 1`,
+		`via_maris_egress_unlisted_total{policy_namespace="workspace",kind="dns",destination="pypi.org."} 1`,
+		`via_maris_egress_unlisted_total{policy_namespace="workspace",kind="connection",destination="pypi.org"} 1`,
+		`via_maris_egress_unlisted_total{policy_namespace="workspace",kind="connection",destination="192.0.2.1"} 1`,
 		`via_maris_egress_lost_events_total{source="HUBBLE_RING_BUFFER"} 2`,
 	} {
-		if !strings.Contains(out, want) {
+		if !strings.Contains(out, "\n"+want+"\n") {
 			t.Errorf("metrics lack %s:\n%s", want, out)
 		}
 	}
@@ -548,7 +701,7 @@ func TestEgressObserveEndsOnARelayMessageItCannotRead(t *testing.T) {
 	relay := fakeRelay(t, got, [][]byte{dnsRequest("pypi.org.").response(), {0xff}})
 	cfg := &EgressConfig{Listen: ":0", Relay: relay, Policies: []PolicyRef{{"workspace", "workspace-egress"}}}
 	err := egressObserve(context.Background(), cfg, newFakeKube(t, k), h2cClient(), newUnlistedCounter([]string{"workspace"}))
-	if err == nil || !strings.Contains(err.Error(), "relay message") {
+	if err == nil || !strings.Contains(err.Error(), "relay message") || !strings.Contains(err.Error(), "Check the Hubble Relay logs for "+relay) {
 		t.Fatalf("observer ended with %v, want the unreadable message", err)
 	}
 }

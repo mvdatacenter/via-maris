@@ -6,7 +6,7 @@ A version listed as malicious in published advisory data is refused, and so is a
 
 `via-maris recheck` runs the same check over what is already in use. It reads every lockfile in an organization's repositories, alerts on each locked version now listed as malicious, and writes the list of versions in use, so a fix for one of them passes the hold.
 
-`via-maris egress-observe` counts what a Cilium egress policy not yet enforced would refuse.
+`via-maris egress-observe` counts unlisted DNS requests and outbound connections before and after Cilium starts enforcing an egress policy.
 
 `via-maris hold-lag` reports each month how many malicious versions were still unlisted when each ecosystem's hold ended.
 

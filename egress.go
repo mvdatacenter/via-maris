@@ -555,7 +555,7 @@ func pbParse(b []byte) (pbMsg, error) {
 
 func (m pbMsg) uint(num int) uint64 {
 	if v := m[num]; len(v) > 0 {
-		x, _ := binary.Uvarint(v[0])
+		x, _ := binary.Uvarint(v[len(v)-1])
 		return x
 	}
 	return 0
@@ -563,7 +563,7 @@ func (m pbMsg) uint(num int) uint64 {
 
 func (m pbMsg) str(num int) string {
 	if v := m[num]; len(v) > 0 {
-		return string(v[0])
+		return string(v[len(v)-1])
 	}
 	return ""
 }
@@ -576,12 +576,24 @@ func (m pbMsg) strs(num int) []string {
 	return out
 }
 
-func (m pbMsg) sub(num int) pbMsg {
-	if v := m[num]; len(v) > 0 {
-		s, _ := pbParse(v[0])
-		return s
+func (m pbMsg) sub(num int, name string) (pbMsg, error) {
+	// Protobuf merges repeated occurrences of a singular message. Parse each
+	// separately so a truncated field cannot consume bytes from its successor.
+	var merged pbMsg
+	for _, raw := range m[num] {
+		s, err := pbParse(raw)
+		if err != nil {
+			return nil, fmt.Errorf("relay %s: %w", name, err)
+		}
+		if merged == nil {
+			merged = s
+			continue
+		}
+		for field, values := range s {
+			merged[field] = append(merged[field], values...)
+		}
 	}
-	return pbMsg{}
+	return merged, nil
 }
 
 // Encoded by hand so the binary stays on the standard library. Field numbers
@@ -592,9 +604,11 @@ const (
 	respLostEvents = 3  // GetFlowsResponse.lost_events
 	lostSource     = 1  // LostEvent.source
 	lostNumEvents  = 2  // LostEvent.num_events_lost
+	flowVerdict    = 2  // Flow.verdict
 	flowIP         = 5  // Flow.IP
 	ipDestination  = 2  // IP.destination
 	flowSource     = 8  // Flow.source
+	flowDest       = 9  // Flow.destination
 	endpointNS     = 3  // Endpoint.namespace
 	endpointLabels = 4  // Endpoint.labels
 	flowDestNames  = 14 // Flow.destination_names
@@ -605,61 +619,113 @@ const (
 	flowEventType  = 19 // Flow.event_type
 	eventTypeType  = 1  // CiliumEventType.type
 	flowDirection  = 22 // Flow.traffic_direction; EGRESS is 2
+	flowDropReason = 25 // Flow.drop_reason_desc
 	flowEgressBy   = 21001
 	policyLabels   = 3 // Policy.labels
+	verdictDropped = 2
+	policyDenied   = 133 // POLICY_DENIED (default deny)
+	policyDeny     = 181 // POLICY_DENY (explicit deny)
 )
+
+// An enforced policy has no allow-any-egress rule. Hubble reports its
+// refusals in the policy verdict itself. Reading only type 5 avoids counting
+// the same packet again through a separate drop notification.
+func unlistedConnection(f pbMsg) (bool, error) {
+	if f.uint(flowVerdict) == verdictDropped {
+		if reason := f.uint(flowDropReason); reason != policyDenied && reason != policyDeny {
+			return false, nil
+		}
+		dst, err := f.sub(flowDest, "destination")
+		if err != nil {
+			return false, err
+		}
+		for _, label := range dst.strs(endpointLabels) {
+			switch label {
+			case "reserved:world", "reserved:world-ipv4", "reserved:world-ipv6":
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	matched := false
+	for _, raw := range f[flowEgressBy] {
+		pm, err := pbParse(raw)
+		if err != nil {
+			return false, fmt.Errorf("relay egress policy: %w", err)
+		}
+		for _, label := range pm.strs(policyLabels) {
+			if label == allowAnyEgress {
+				matched = true
+			}
+		}
+	}
+	return matched, nil
+}
 
 func observeFlow(buf []byte, set *policySet, c *unlistedCounter) error {
 	top, err := pbParse(buf)
 	if err != nil {
 		return fmt.Errorf("relay message: %w", err)
 	}
-	if le := top.sub(respLostEvents); len(le) > 0 {
+	le, err := top.sub(respLostEvents, "lost events")
+	if err != nil {
+		return err
+	}
+	if len(le) > 0 {
 		c.addLost(le.uint(lostSource), le.uint(lostNumEvents))
 		return nil
 	}
-	if len(top[respFlow]) == 0 {
-		return nil
+	f, err := top.sub(respFlow, "flow")
+	if err != nil || f == nil {
+		return err
 	}
-	f, err := pbParse(top[respFlow][0])
+	src, err := f.sub(flowSource, "source")
 	if err != nil {
-		return fmt.Errorf("relay flow: %w", err)
+		return err
 	}
-	src := f.sub(flowSource)
 	ns := src.str(endpointNS)
 	p := set.get(ns)
 	if p == nil || !p.selects(src.strs(endpointLabels)) {
 		return nil
 	}
-	switch f.sub(flowEventType).uint(eventTypeType) {
+	event, err := f.sub(flowEventType, "event type")
+	if err != nil {
+		return err
+	}
+	switch event.uint(eventTypeType) {
 	case 5:
 		if f.uint(flowDirection) != 2 {
 			return nil
 		}
-		for _, raw := range f[flowEgressBy] {
-			pm, _ := pbParse(raw)
-			for _, l := range pm.strs(policyLabels) {
-				if l != allowAnyEgress {
-					continue
-				}
-				ip := f.sub(flowIP).str(ipDestination)
-				if set.isService(ip) {
-					return nil
-				}
-				dst := f.str(flowDestNames)
-				if dst == "" {
-					dst = ip
-				}
-				c.add(ns, "connection", dst)
-				return nil
-			}
+		unlisted, err := unlistedConnection(f)
+		if err != nil || !unlisted {
+			return err
 		}
-	case 129:
-		l7 := f.sub(flowL7)
-		if l7.uint(l7Type) != 1 || len(l7[l7DNS]) == 0 {
+		address, err := f.sub(flowIP, "IP")
+		if err != nil {
+			return err
+		}
+		ip := address.str(ipDestination)
+		if set.isService(ip) {
 			return nil
 		}
-		if q := fqdn(l7.sub(l7DNS).str(dnsQuery)); strings.Count(q, ".") > 1 && !p.listed(q) {
+		dst := ip
+		if names := f[flowDestNames]; len(names) > 0 && len(names[0]) > 0 {
+			dst = string(names[0])
+		}
+		if dst != "" {
+			c.add(ns, "connection", dst)
+		}
+	case 129:
+		l7, err := f.sub(flowL7, "L7")
+		if err != nil || l7.uint(l7Type) != 1 {
+			return err
+		}
+		dns, err := l7.sub(l7DNS, "DNS")
+		if err != nil || dns == nil {
+			return err
+		}
+		if q := fqdn(dns.str(dnsQuery)); strings.Count(q, ".") > 1 && !p.listed(q) {
 			c.add(ns, "dns", q)
 		}
 	}
@@ -701,7 +767,7 @@ func followRelay(ctx context.Context, client *http.Client, relay string, namespa
 			return fmt.Errorf("relay stream: %w", err)
 		}
 		if err := observeFlow(buf, set, c); err != nil {
-			return err
+			return fmt.Errorf("%w. Check the Hubble Relay logs for %s and verify its GetFlows schema against Cilium v1.19.0", err, relay)
 		}
 	}
 }
