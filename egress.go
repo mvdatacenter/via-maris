@@ -20,6 +20,7 @@ import (
 	"os/signal"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -85,7 +86,9 @@ type cnp struct {
 			MatchExpressions []json.RawMessage `json:"matchExpressions"`
 		} `json:"endpointSelector"`
 		Egress []struct {
+			ToFQDNs []dnsRule `json:"toFQDNs"`
 			ToPorts []struct {
+				Ports []policyPort `json:"ports"`
 				Rules *struct {
 					DNS []dnsRule `json:"dns"`
 				} `json:"rules"`
@@ -100,9 +103,45 @@ type dnsRule struct {
 	MatchPattern string `json:"matchPattern"`
 }
 
+type policyPort struct {
+	Port     string `json:"port"`
+	EndPort  uint64 `json:"endPort"`
+	Protocol string `json:"protocol"`
+}
+
 type egressPolicy struct {
 	selector map[string]string
 	listed   func(string) bool
+	hosts    []hostRule
+}
+
+type hostRule struct {
+	matches func(string) bool
+	ports   []policyPort
+}
+
+func (p *egressPolicy) listedHost(names []string, protocol string, port uint64) string {
+	for _, name := range names {
+		for _, h := range p.hosts {
+			if name == "" || !h.matches(name) {
+				continue
+			}
+			if len(h.ports) == 0 {
+				return name
+			}
+			for _, pp := range h.ports {
+				first, err := strconv.ParseUint(pp.Port, 10, 16)
+				if err != nil || protocol == "" {
+					continue
+				}
+				anyProtocol := pp.Protocol == "" || pp.Protocol == "ANY"
+				if (anyProtocol || pp.Protocol == protocol) && port >= first && port <= max(first, pp.EndPort) {
+					return name
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func compilePolicy(p cnp) (*egressPolicy, error) {
@@ -113,11 +152,21 @@ func compilePolicy(p cnp) (*egressPolicy, error) {
 		return nil, errors.New("an endpointSelector with matchExpressions is not read")
 	}
 	var rules []dnsRule
+	var hosts []hostRule
 	for _, e := range p.Spec.Egress {
+		var ports []policyPort
 		for _, tp := range e.ToPorts {
+			ports = append(ports, tp.Ports...)
 			if tp.Rules != nil {
 				rules = append(rules, tp.Rules.DNS...)
 			}
+		}
+		if len(e.ToFQDNs) > 0 {
+			matches, err := dnsMatcher(e.ToFQDNs)
+			if err != nil {
+				return nil, err
+			}
+			hosts = append(hosts, hostRule{matches: matches, ports: ports})
 		}
 	}
 	listed, err := dnsMatcher(rules)
@@ -128,7 +177,7 @@ func compilePolicy(p cnp) (*egressPolicy, error) {
 	for k, v := range p.Spec.EndpointSelector.MatchLabels {
 		sel[labelKeyWithoutSource(k)] = v
 	}
-	return &egressPolicy{selector: sel, listed: listed}, nil
+	return &egressPolicy{selector: sel, listed: listed, hosts: hosts}, nil
 }
 
 // A Kubernetes label key holds no colon, so the first one ends the source.
@@ -215,7 +264,9 @@ type unlistedCounter struct {
 
 type egressKey struct{ namespace, kind, destination string }
 
-var egressKinds = []string{"connection", "dns"}
+const listedKind = "listed"
+
+var egressKinds = []string{"connection", "dns", listedKind}
 
 func newUnlistedCounter(namespaces []string) *unlistedCounter {
 	c := &unlistedCounter{counts: map[egressKey]uint64{}, last: map[egressKey]time.Time{}, names: map[[2]string]int{}, now: time.Now}
@@ -246,7 +297,11 @@ func (c *unlistedCounter) add(ns, kind, dst string) {
 		} else {
 			c.names[[2]string{ns, kind}]++
 		}
-		log.Printf("egress %s %s %s: first unlisted event", ns, kind, dst)
+		if kind == listedKind {
+			log.Printf("egress %s connection %s: listed, and Cilium matched it to no rule that lists it", ns, dst)
+		} else {
+			log.Printf("egress %s %s %s: first unlisted event", ns, kind, dst)
+		}
 	}
 	c.counts[k]++
 	c.last[k] = now
@@ -292,7 +347,16 @@ func (c *unlistedCounter) metrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(&buf, "via_maris_build_info{version=%q} 1\n", version)
 	buf.WriteString("# TYPE via_maris_egress_unlisted_total counter\n")
 	for _, k := range keys {
+		if k.kind == listedKind {
+			continue
+		}
 		fmt.Fprintf(&buf, "via_maris_egress_unlisted_total{policy_namespace=%q,kind=%q,destination=%q} %d\n", k.namespace, k.kind, k.destination, c.counts[k])
+	}
+	buf.WriteString("# TYPE via_maris_egress_listed_unmatched_total counter\n")
+	for _, k := range keys {
+		if k.kind == listedKind {
+			fmt.Fprintf(&buf, "via_maris_egress_listed_unmatched_total{policy_namespace=%q,destination=%q} %d\n", k.namespace, k.destination, c.counts[k])
+		}
 	}
 	buf.WriteString("# TYPE via_maris_egress_lost_events_total counter\n")
 	for i, src := range lostSources {
@@ -607,6 +671,8 @@ const (
 	flowVerdict    = 2  // Flow.verdict
 	flowIP         = 5  // Flow.IP
 	ipDestination  = 2  // IP.destination
+	flowL4         = 6  // Flow.l4
+	l4DestPort     = 2  // TCP, UDP and SCTP.destination_port
 	flowSource     = 8  // Flow.source
 	flowDest       = 9  // Flow.destination
 	endpointNS     = 3  // Endpoint.namespace
@@ -626,6 +692,23 @@ const (
 	policyDenied   = 133 // POLICY_DENIED (default deny)
 	policyDeny     = 181 // POLICY_DENY (explicit deny)
 )
+
+var l4Protocols = map[int]string{1: "TCP", 2: "UDP", 5: "SCTP"}
+
+func destinationPort(f pbMsg) (string, uint64, error) {
+	l4, err := f.sub(flowL4, "L4")
+	if err != nil {
+		return "", 0, err
+	}
+	for num, protocol := range l4Protocols {
+		if len(l4[num]) == 0 {
+			continue
+		}
+		p, err := l4.sub(num, "port")
+		return protocol, p.uint(l4DestPort), err
+	}
+	return "", 0, nil
+}
 
 // An enforced policy has no allow-any-egress rule. Hubble reports its
 // refusals in the policy verdict itself. Reading only type 5 avoids counting
@@ -709,9 +792,20 @@ func observeFlow(buf []byte, set *policySet, c *unlistedCounter) error {
 		if set.isService(ip) {
 			return nil
 		}
+		protocol, port, err := destinationPort(f)
+		if err != nil {
+			return err
+		}
+		names := f.strs(flowDestNames)
+		if f.uint(flowDropReason) != policyDeny {
+			if host := p.listedHost(names, protocol, port); host != "" {
+				c.add(ns, listedKind, host)
+				return nil
+			}
+		}
 		dst := ip
-		if names := f[flowDestNames]; len(names) > 0 && len(names[0]) > 0 {
-			dst = string(names[0])
+		if len(names) > 0 && names[0] != "" {
+			dst = names[0]
 		}
 		if dst != "" {
 			c.add(ns, "connection", dst)
