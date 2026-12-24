@@ -139,6 +139,8 @@ func TestCounterShowsEachNamespaceBeforeItsFirstEvent(t *testing.T) {
 		`via_maris_egress_unlisted_total{policy_namespace="arc-runners",kind="dns",destination="other"} 0`,
 		`via_maris_egress_unlisted_total{policy_namespace="workspace",kind="connection",destination="other"} 0`,
 		`via_maris_egress_unlisted_total{policy_namespace="workspace",kind="dns",destination="other"} 0`,
+		`via_maris_egress_listed_unmatched_total{policy_namespace="arc-runners",destination="other"} 0`,
+		`via_maris_egress_listed_unmatched_total{policy_namespace="workspace",destination="other"} 0`,
 		`via_maris_egress_lost_events_total{source="HUBBLE_RING_BUFFER"} 0`,
 		`via_maris_egress_lost_events_total{source="PERF_EVENT_RING_BUFFER"} 0`,
 		`via_maris_egress_lost_events_total{source="other"} 0`,
@@ -192,6 +194,9 @@ type testFlow struct {
 	dnsQuery  string
 	dnsType   uint64
 	destName  string
+	moreNames []string
+	proto     int
+	port      uint64
 	destIP    string
 	destLabel string
 	verdict   uint64
@@ -221,6 +226,12 @@ func (tf testFlow) response() []byte {
 	}
 	if tf.destName != "" {
 		f = pbString(f, flowDestNames, tf.destName)
+	}
+	for _, n := range tf.moreNames {
+		f = pbString(f, 14, n)
+	}
+	if tf.proto != 0 {
+		f = pbBytes(f, 6, pbBytes(nil, tf.proto, pbVarint(nil, 2, tf.port)))
 	}
 	if tf.dnsQuery != "" {
 		l7 := pbVarint(nil, l7Type, tf.dnsType)
@@ -302,6 +313,89 @@ func TestObserveFlowCountsExternalPolicyDrops(t *testing.T) {
 	}
 }
 
+const listedPolicy = `{
+  "metadata": {"name": "arc-runners-egress", "namespace": "workspace", "resourceVersion": "1"},
+  "spec": {
+    "endpointSelector": {"matchLabels": {"app": "workspace"}},
+    "egress": [
+      {"toPorts": [{"ports": [{"port": "53", "protocol": "ANY"}],
+                    "rules": {"dns": [{"matchPattern": "*"}]}}]},
+      {"toFQDNs": [{"matchName": "github.com"}, {"matchPattern": "*.blob.core.windows.net"}],
+       "toPorts": [{"ports": [{"port": "443", "protocol": "TCP"}]}]},
+      {"toFQDNs": [{"matchName": "github.com"}], "toPorts": [{"ports": [{"port": "22", "protocol": "TCP"}]}]},
+      {"toFQDNs": [{"matchName": "range.example.org"}], "toPorts": [{"ports": [{"port": "8000", "endPort": 8010}]}]},
+      {"toFQDNs": [{"matchName": "named.example.org"}], "toPorts": [{"ports": [{"port": "https", "protocol": "TCP"}]}]},
+      {"toFQDNs": [{"matchName": "any.example.org"}]}
+    ]
+  }
+}`
+
+func TestObserveFlowKeepsListedHostsOutOfTheUnlistedCount(t *testing.T) {
+	set := &policySet{by: map[string]*egressPolicy{"workspace": compiled(t, listedPolicy)}}
+	const blob = "productionresultssa0.blob.core.windows.net"
+	for _, tc := range []struct {
+		name   string
+		dst    string
+		more   []string
+		proto  int
+		port   uint64
+		listed string // the listed name counted apart, or "" when the connection is unlisted
+	}{
+		{"pattern on its port", blob, nil, 1, 443, blob},
+		{"name on its port", "github.com", nil, 1, 443, "github.com"},
+		{"name on its second rule's port", "github.com", nil, 1, 22, "github.com"},
+		{"listed name after an unlisted one", "alias.example.net", []string{"github.com"}, 1, 443, "github.com"},
+		{"last port of a range with no protocol", "range.example.org", nil, 2, 8010, "range.example.org"},
+		{"rule with no ports", "any.example.org", nil, 5, 9, "any.example.org"},
+		{"another port", blob, nil, 1, 80, ""},
+		{"another rule's port", blob, nil, 1, 22, ""},
+		{"another protocol", "github.com", nil, 2, 443, ""},
+		{"past the range", "range.example.org", nil, 1, 8011, ""},
+		{"named port", "named.example.org", nil, 1, 443, ""},
+		{"no port in the flow", "github.com", nil, 0, 0, ""},
+		{"name only DNS rules list", "pypi.org", nil, 1, 443, ""},
+		{"address with no name", "", nil, 1, 443, ""},
+	} {
+		for _, dropped := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s dropped %t", tc.name, dropped), func(t *testing.T) {
+				tf := policyVerdict(tc.dst, "192.0.2.1", []string{allowAnyEgress})
+				if dropped {
+					tf = policyDrop(tc.dst, "192.0.2.1")
+				}
+				tf.moreNames, tf.proto, tf.port = tc.more, tc.proto, tc.port
+				c := newUnlistedCounter([]string{"workspace"})
+				if err := observeFlow(tf.response(), set, c); err != nil {
+					t.Fatal(err)
+				}
+				out := metricsText(c)
+				want := fmt.Sprintf(`via_maris_egress_listed_unmatched_total{policy_namespace="workspace",destination=%q} 1`, tc.listed)
+				if tc.listed == "" {
+					dst := tc.dst
+					if dst == "" {
+						dst = "192.0.2.1"
+					}
+					want = fmt.Sprintf(`via_maris_egress_unlisted_total{policy_namespace="workspace",kind="connection",destination=%q} 1`, dst)
+				}
+				if !strings.Contains(out, want+"\n") || strings.Count(out, "destination=") != 4 {
+					t.Errorf("want only %s counted:\n%s", want, out)
+				}
+			})
+		}
+	}
+
+	t.Run("explicit deny", func(t *testing.T) {
+		tf := policyDrop("github.com", "192.0.2.1")
+		tf.reason, tf.proto, tf.port = 181, 1, 443
+		c := newUnlistedCounter([]string{"workspace"})
+		if err := observeFlow(tf.response(), set, c); err != nil {
+			t.Fatal(err)
+		}
+		if out := metricsText(c); !strings.Contains(out, `kind="connection",destination="github.com"} 1`) {
+			t.Errorf("a deny rule refuses a listed host, so it is counted:\n%s", out)
+		}
+	})
+}
+
 func TestObserveFlowRejectsMalformedNestedMessages(t *testing.T) {
 	set := &policySet{by: map[string]*egressPolicy{"workspace": compiled(t, policyJSON("1"))}}
 	bad := []byte{0xff}
@@ -327,6 +421,8 @@ func TestObserveFlowRejectsMalformedNestedMessages(t *testing.T) {
 		"policy after allow":         flow(allowed, flowEgressBy, bad),
 		"policy":                     flow(verdict, flowEgressBy, bad),
 		"IP":                         flow(policyDrop("example.org", ""), flowIP, bad),
+		"L4":                         flow(policyDrop("example.org", ""), 6, bad),
+		"port":                       flow(policyDrop("example.org", ""), 6, pbBytes(nil, 1, bad)),
 		"L7":                         flow(dns, flowL7, bad),
 		"DNS":                        flow(dns, flowL7, pbBytes(pbVarint(nil, l7Type, 1), l7DNS, bad)),
 	} {
