@@ -61,6 +61,32 @@ func TestTheNextPassReadsTheKeptExportUntilItChanges(t *testing.T) {
 	wantLoaded(t, newDB(), osv, "MAL-2", 2)
 }
 
+func TestASecondRecheckPassDownloadsNoUnchangedExport(t *testing.T) {
+	env := newRecheckEnv(t)
+	env.gh.repos = []map[string]any{repo("mvdatacenter/app", false)}
+	env.gh.tarballs["/repos/mvdatacenter/app/tarball/main"] = tarball(t, map[string]string{"package-lock.json": "{}"})
+	env.locked = []lockedPackage{{"mvdatacenter/app", "package-lock.json", "npm", "fsevents", "1.2.4"}}
+	next, err := newRecheckRun(env.run.cfg, http.DefaultClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.src = env.run.src
+
+	for i, pass := range []*recheckRun{env.run, next} {
+		if err := pass.run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if len(env.am.alerts) != i+1 {
+			t.Errorf("%d alerts after pass %d, want one from each", len(env.am.alerts), i+1)
+		}
+	}
+	for _, eco := range env.run.cfg.Ecosystems {
+		if n := env.osv.downloads[eco]; n != 1 {
+			t.Errorf("two passes downloaded the %s export %d times, want 1", eco, n)
+		}
+	}
+}
+
 func TestADamagedKeptExportIsDownloadedAndReplaced(t *testing.T) {
 	osv, store, newDB := newKeptExportEnv(t)
 	wantLoaded(t, newDB(), osv, "MAL-1", 1)
