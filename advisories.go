@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"sort"
 	"strings"
@@ -120,6 +122,7 @@ func inRange(eco string, r osvRange, v string) bool {
 
 type ecosystemData struct {
 	byPackage map[string][]*advisory
+	etag      string
 	loaded    time.Time
 	entries   int
 	malicious int
@@ -128,6 +131,7 @@ type ecosystemData struct {
 type advisoryDB struct {
 	source string
 	client *http.Client
+	kept   *objectStore // nil keeps no export past this process
 	mu     sync.RWMutex
 	eco    map[string]*ecosystemData
 }
@@ -139,23 +143,40 @@ func packageKey(eco, name string) string {
 	return name
 }
 
-func readExport(ctx context.Context, client *http.Client, source, eco string, fn func(*osvEntry)) error {
+var errExportUnchanged = errors.New("the export has not changed")
+
+func getExport(ctx context.Context, client *http.Client, source, eco, have string) ([]byte, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source+"/"+eco+"/all.zip", nil)
 	if err != nil {
-		return err
+		return nil, "", err
+	}
+	if have != "" {
+		req.Header.Set("If-None-Match", have)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	defer resp.Body.Close()
+	if have != "" && resp.StatusCode == http.StatusNotModified {
+		return nil, have, errExportUnchanged
+	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("GET %s: %s", req.URL, resp.Status)
+		return nil, "", fmt.Errorf("GET %s: %s", req.URL, resp.Status)
 	}
 	body, err := io.ReadAll(resp.Body)
+	return body, resp.Header.Get("ETag"), err
+}
+
+func readExport(ctx context.Context, client *http.Client, source, eco string, fn func(*osvEntry)) error {
+	body, _, err := getExport(ctx, client, source, eco, "")
 	if err != nil {
 		return err
 	}
+	return parseExport(body, fn)
+}
+
+func parseExport(body []byte, fn func(*osvEntry)) error {
 	zr, err := zip.NewReader(bytes.NewReader(body), int64(len(body)))
 	if err != nil {
 		return err
@@ -178,9 +199,9 @@ func readExport(ctx context.Context, client *http.Client, source, eco string, fn
 	return nil
 }
 
-func (db *advisoryDB) load(ctx context.Context, eco string) error {
-	data := &ecosystemData{byPackage: map[string][]*advisory{}}
-	err := readExport(ctx, db.client, db.source, eco, func(e *osvEntry) {
+func indexExport(eco string, body []byte, etag string) (*ecosystemData, error) {
+	data := &ecosystemData{byPackage: map[string][]*advisory{}, etag: etag}
+	err := parseExport(body, func(e *osvEntry) {
 		data.entries++
 		mal := strings.HasPrefix(e.ID, "MAL-")
 		if mal {
@@ -199,6 +220,23 @@ func (db *advisoryDB) load(ctx context.Context, eco string) error {
 		}
 	})
 	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func (db *advisoryDB) load(ctx context.Context, eco string) error {
+	db.mu.RLock()
+	held := db.eco[eco]
+	db.mu.RUnlock()
+	var data *ecosystemData
+	var err error
+	if held == nil && db.kept != nil {
+		data, err = db.loadKept(ctx, eco)
+	} else {
+		data, err = db.refresh(ctx, eco, held)
+	}
+	if err != nil {
 		return err
 	}
 	data.loaded = time.Now()
@@ -206,6 +244,65 @@ func (db *advisoryDB) load(ctx context.Context, eco string) error {
 	db.eco[eco] = data
 	db.mu.Unlock()
 	return nil
+}
+
+func (db *advisoryDB) refresh(ctx context.Context, eco string, held *ecosystemData) (*ecosystemData, error) {
+	have := ""
+	if held != nil {
+		have = held.etag
+	}
+	body, etag, err := getExport(ctx, db.client, db.source, eco, have)
+	if errors.Is(err, errExportUnchanged) {
+		same := *held
+		return &same, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return indexExport(eco, body, etag)
+}
+
+const sourceETag = "X-Amz-Meta-Source-Etag"
+
+func keptExportKey(eco string) string { return "advisories/" + eco + "/all.zip" }
+
+func (db *advisoryDB) loadKept(ctx context.Context, eco string) (*ecosystemData, error) {
+	key := keptExportKey(eco)
+	have := ""
+	copied, header, err := db.kept.getWithHeader(ctx, key)
+	if err == nil {
+		defer copied.Close()
+		have = header.Get(sourceETag)
+	} else if !errors.Is(err, errNoObject) {
+		log.Printf("advisories %s: the kept export is unreadable, so it is downloaded: %v", eco, err)
+	}
+
+	body, etag, err := getExport(ctx, db.client, db.source, eco, have)
+	if errors.Is(err, errExportUnchanged) {
+		body, err = io.ReadAll(copied)
+		if err == nil {
+			var data *ecosystemData
+			if data, err = indexExport(eco, body, have); err == nil {
+				log.Printf("advisories %s: unchanged, read from the kept export", eco)
+				return data, nil
+			}
+		}
+		log.Printf("advisories %s: the kept export is unreadable, so it is downloaded: %v", eco, err)
+		body, etag, err = getExport(ctx, db.client, db.source, eco, "")
+	}
+	if err != nil {
+		return nil, err
+	}
+	data, err := indexExport(eco, body, etag)
+	if err != nil {
+		return nil, err
+	}
+	if etag != "" {
+		if err := db.kept.putWithHeader(ctx, key, "application/zip", body, http.Header{sourceETag: {etag}}); err != nil {
+			log.Printf("advisories %s: the export was not kept, so the next pass downloads it again: %v", eco, err)
+		}
+	}
+	return data, nil
 }
 
 func (db *advisoryDB) lookup(eco, name string) []*advisory {
