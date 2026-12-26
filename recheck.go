@@ -505,10 +505,10 @@ func newRecheckRun(cfg *RecheckConfig, client *http.Client) (*recheckRun, error)
 	run := &recheckRun{
 		cfg:     cfg,
 		client:  client,
-		db:      &advisoryDB{source: cfg.Advisories.Source, client: client, eco: map[string]*ecosystemData{}},
 		inUse:   newObjectStore(cfg.InUse.Store, client),
 		records: newObjectStore(cfg.Records.Store, client),
 	}
+	run.db = &advisoryDB{source: cfg.Advisories.Source, client: client, kept: run.inUse, eco: map[string]*ecosystemData{}}
 	run.src = recheckSources{
 		fetchAll: func(ctx context.Context, root string) (int, error) {
 			if err := app.mint(ctx); err != nil {

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"sort"
@@ -49,14 +50,19 @@ func (s *objectStore) get(ctx context.Context, key string) (io.ReadCloser, error
 }
 
 func (s *objectStore) getTagged(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	body, header, err := s.getWithHeader(ctx, key)
+	return body, header.Get("ETag"), err
+}
+
+func (s *objectStore) getWithHeader(ctx context.Context, key string) (io.ReadCloser, http.Header, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.objectURL(key), nil)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, err
 	}
 	s.sign(req, emptySHA256, time.Now())
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
@@ -65,9 +71,9 @@ func (s *objectStore) getTagged(ctx context.Context, key string) (io.ReadCloser,
 		if resp.StatusCode == http.StatusNotFound {
 			err = fmt.Errorf("%w: %w", errNoObject, err)
 		}
-		return nil, "", err
+		return nil, nil, err
 	}
-	return resp.Body, resp.Header.Get("ETag"), nil
+	return resp.Body, resp.Header, nil
 }
 
 func (s *objectStore) put(ctx context.Context, key, contentType string, body []byte) error {
@@ -75,14 +81,20 @@ func (s *objectStore) put(ctx context.Context, key, contentType string, body []b
 }
 
 func (s *objectStore) putIf(ctx context.Context, key, contentType string, body []byte, condition, value string) error {
+	header := http.Header{}
+	if condition != "" {
+		header.Set(condition, value)
+	}
+	return s.putWithHeader(ctx, key, contentType, body, header)
+}
+
+func (s *objectStore) putWithHeader(ctx context.Context, key, contentType string, body []byte, header http.Header) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, s.objectURL(key), bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
+	maps.Copy(req.Header, header)
 	req.Header.Set("Content-Type", contentType)
-	if condition != "" {
-		req.Header.Set(condition, value)
-	}
 	sum := sha256.Sum256(body)
 	s.sign(req, hex.EncodeToString(sum[:]), time.Now())
 	resp, err := s.client.Do(req)
