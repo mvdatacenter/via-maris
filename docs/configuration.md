@@ -21,7 +21,7 @@ Tags up to `v0.1.9` were published from a tag pushed by hand and are signed for 
 ## Sections
 
 - `listen`: the address to serve on, `:8480` in the example.
-- `advisories`: where the OSV per-ecosystem `all.zip` exports are read from. `refresh` sets how often they are re-read. `maxAge` sets how old the loaded data may be before every checked request is refused.
+- `advisories`: where the OSV per-ecosystem `all.zip` exports are read from. `refresh` sets how often the gateway asks for them again; it downloads one only when its `ETag` has changed since the last load. `maxAge` sets how old the loaded data may be before every checked request is refused.
 - `inUse`: an object in an S3-compatible store that lists the versions already in use, shaped `{"generated": "<RFC 3339>", "ecosystems": {"npm": {"<package>": ["<version>"]}}}`. The re-check writes it. A version inside the hold is served when it fixes an advisory against a version in that list. `maxAge` bounds how stale the object may be.
 - `records`: where decision records are uploaded, as NDJSON batches under `prefix`. A record is written to stdout for every decision. A record of a version whose publication time the check read carries that time as `published`, so it stays known after the upstream removes the version. For a Go module that time is when the module proxy first served the version, which the gateway reads from the Go index for the last hold and an hour, so a Go version first served before then carries none. Once the oldest unshipped record is older than `maxUnshipped`, every request is answered 503.
 - `upstreams`: one entry per registry fronted, served under `/<name>/`.
@@ -140,7 +140,7 @@ On 2026-11-25 wheels from files.pythonhosted.org arrived through the gateway at 
 
 `via-maris recheck <recheck.json>` makes one pass and exits, so a scheduler runs it on an interval. [`recheck.example.json`](../recheck.example.json) carries every field. A pass:
 
-1. Loads the OSV exports for each of `ecosystems` from `advisories.source`, the same exports the gateway reads.
+1. Loads the OSV exports for each of `ecosystems` from `advisories.source`, the same exports the gateway reads. It keeps each one it downloads in the `inUse` store as `advisories/<ecosystem>/all.zip`, with the source's `ETag`, and the next pass reads that copy while the source still serves the same `ETag`. On 2026-12-26 the npm, PyPI and Go exports held 278 MB together, so the bucket needs room for that. A copy that is missing or unreadable, or a store that does not answer here, costs a download and does not fail the pass.
 2. Mints an installation token for the GitHub App that `github` names, asking for Contents read alone. The App's id, installation id and PEM private key are read from the environment variables the section names.
 3. Downloads the default branch of every repository the installation reaches under `github.owner`, leaving out archived ones, into a directory of its own under `workDir`, which it removes when it ends. Only regular files and directories are written.
 4. Runs the OSV-Scanner binary at `osvScanner` over them to list every locked package version. OSV-Scanner's own vulnerability matching is switched off. The versions are matched against the exports by the gateway's own check, so a lockfile entry is judged exactly as an install of it would be.

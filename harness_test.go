@@ -22,6 +22,7 @@ import (
 type fakeStore struct {
 	mu               sync.Mutex
 	objects          map[string][]byte
+	sourceETags      map[string]string
 	fail             bool
 	beforePut        func(objects map[string][]byte, key string)
 	beforeList       func(objects map[string][]byte)
@@ -31,7 +32,7 @@ type fakeStore struct {
 func etagOf(b []byte) string { return fmt.Sprintf("%q", fmt.Sprintf("%x", sha256.Sum256(b))) }
 
 func newFakeStore(t *testing.T) (*fakeStore, *httptest.Server) {
-	s := &fakeStore{objects: map[string][]byte{}}
+	s := &fakeStore{objects: map[string][]byte{}, sourceETags: map[string]string{}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 Credential=test-key/") {
 			http.Error(w, "unsigned", http.StatusForbidden)
@@ -56,6 +57,7 @@ func newFakeStore(t *testing.T) (*fakeStore, *httptest.Server) {
 				return
 			}
 			s.objects[r.URL.Path] = b
+			s.sourceETags[r.URL.Path] = r.Header.Get(sourceETag)
 		case http.MethodGet:
 			if r.URL.Query().Get("list-type") == "2" {
 				if s.beforeList != nil {
@@ -70,6 +72,9 @@ func newFakeStore(t *testing.T) (*fakeStore, *httptest.Server) {
 				return
 			}
 			w.Header().Set("ETag", etagOf(b))
+			if tag := s.sourceETags[r.URL.Path]; tag != "" {
+				w.Header().Set(sourceETag, tag)
+			}
 			w.Write(b)
 		}
 	}))
@@ -136,21 +141,28 @@ func (s *fakeStore) keys(prefix string) []string {
 }
 
 type osvExport struct {
-	mu   sync.Mutex
-	zips map[string][]byte
+	mu        sync.Mutex
+	zips      map[string][]byte
+	downloads map[string]int
 }
 
 func newOSVExport(t *testing.T) (*osvExport, *httptest.Server) {
-	e := &osvExport{zips: map[string][]byte{}}
+	e := &osvExport{zips: map[string][]byte{}, downloads: map[string]int{}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		eco, _ := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/"), "/all.zip")
 		e.mu.Lock()
+		defer e.mu.Unlock()
 		b, ok := e.zips[eco]
-		e.mu.Unlock()
 		if !ok {
 			http.NotFound(w, r)
 			return
 		}
+		w.Header().Set("ETag", etagOf(b))
+		if r.Header.Get("If-None-Match") == etagOf(b) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		e.downloads[eco]++
 		w.Write(b)
 	}))
 	t.Cleanup(srv.Close)
