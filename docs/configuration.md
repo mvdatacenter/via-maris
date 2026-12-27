@@ -84,7 +84,7 @@ The archive URL stays on the mirror. Terraform gets a `zh:` checksum and the gat
 
 Provider ZIPs and other pinned files fetched on request share the [1 GiB file limit](../files.go) across active downloads. A larger file returns 403. If other downloads leave too little room, the gateway returns 503.
 
-Terraform can report that a provider is missing when every version was refused. Read `<mirror-url>/<address>/<version>.json` for the reason. A policy refusal returns 409 and an unknown release returns 404. A failed index refresh, stale index or stale advisory export returns 503. The Go upstream's `indexMaxAge` limits the time for the entire refresh. The gateway also logs each refusal.
+Terraform can report that a provider is missing when every version was refused. To see the reason, append `<address>/<version>.json` to the mirror URL. For the example release, read `https://mirror.example.org/go/terraform/registry.terraform.io/hashicorp/random/3.7.2.json`. A policy refusal returns 409 and an unknown release returns 404. A failed index refresh, stale index or stale advisory export returns 503. The Go upstream's `indexMaxAge` limits the time for the entire refresh. The gateway also logs each refusal.
 
 Run `VIA_MARIS_TERRAFORM=/path/to/terraform go test -run '^TestTerraformInit$' .` to exercise a fresh install, a locked install and a refusal against a local HTTPS mirror. On macOS and Windows, use Terraform built with [Go 1.27 or later](https://pkg.go.dev/crypto/x509#SystemCertPool) so the CLI trusts the test certificate through `SSL_CERT_FILE`.
 
