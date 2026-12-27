@@ -114,6 +114,9 @@ func (p TerraformRelease) check(g *gateway, up *Upstream, ix *goIndex, refresh f
 		when = first
 	}
 	vd := g.check(up, p.Module, p.ModuleVersion, when)
+	if why := g.goUnavailable(ix); why != "" {
+		return verdict{Reason: why, Published: when}, http.StatusServiceUnavailable
+	}
 	if !vd.Served {
 		return vd, http.StatusConflict
 	}

@@ -58,11 +58,15 @@ func (b *pinBuffer) Write(p []byte) (int, error) {
 	if int64(b.body.Len())+n > b.g.pinLimit {
 		return 0, errPinTooLarge
 	}
-	if b.g.pinBytes.Add(n) > b.g.pinLimit {
-		b.g.pinBytes.Add(-n)
-		return 0, errPinBusy
+	for {
+		used := b.g.pinBytes.Load()
+		if n > b.g.pinLimit-used {
+			return 0, errPinBusy
+		}
+		if b.g.pinBytes.CompareAndSwap(used, used+n) {
+			return b.body.Write(p)
+		}
 	}
-	return b.body.Write(p)
 }
 
 func (g *gateway) servePin(w http.ResponseWriter, r *http.Request, up *Upstream, f *PinnedFile, pkg, ver string, vd verdict) {

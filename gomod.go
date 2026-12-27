@@ -141,6 +141,10 @@ func (ix *goIndex) readRange(ctx context.Context, from, until time.Time) (time.T
 				resp.Body.Close()
 				return last, errors.New("invalid Go index page")
 			}
+			if e.Timestamp.Before(last) {
+				resp.Body.Close()
+				return last, errors.New("Go index returned a timestamp before cursor")
+			}
 			page = append(page, e)
 			if e.Timestamp.After(pageLast) {
 				pageLast = e.Timestamp
@@ -152,6 +156,9 @@ func (ix *goIndex) readRange(ctx context.Context, from, until time.Time) (time.T
 		}
 		if err := ctx.Err(); err != nil {
 			return last, err
+		}
+		if pageLast.After(time.Now()) {
+			return last, errors.New("Go index returned a future timestamp")
 		}
 		if len(page) == indexPage && !pageLast.After(last) {
 			return last, errors.New("Go index page did not advance")

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -598,5 +599,83 @@ func TestTerraformMetadataEncodingFailure(t *testing.T) {
 	env.g.sendTerraform(res, req, &env.g.cfg.Upstreams[0], providerAddress, "", verdict{Served: true}, terraformMetadata{Versions: map[string]struct{}{}})
 	if rec := env.lastRecord(); rec.Served || rec.Kind != "metadata" || !strings.Contains(rec.Reason, io.ErrClosedPipe.Error()) {
 		t.Errorf("encoder write failure: %+v", rec)
+	}
+}
+
+func TestTerraformRejectsInvalidRefreshState(t *testing.T) {
+	for _, cause := range []string{"before cursor", "future", "advisory data"} {
+		for _, tail := range []string{"index.json", "1.0.0.json", "1.0.0/linux_amd64.zip"} {
+			env := terraformEnv(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("fetched with an invalid policy source")
+			}), "linux_amd64")
+			up := &env.g.cfg.Upstreams[0]
+			up.Terraform = up.Terraform[:1]
+			ix := env.g.goIdx["go"]
+			recent := time.Now().UTC().Add(-day)
+			ix.mu.Lock()
+			ix.last = recent
+			ix.seen[providerModule+"@v1.0.0"] = recent
+			polled := ix.polled
+			ix.mu.Unlock()
+			ix.client = &http.Client{Transport: indexTransport(func(req *http.Request) (*http.Response, error) {
+				var page bytes.Buffer
+				if cause == "advisory data" {
+					env.g.db.mu.Lock()
+					env.g.db.eco["Go"].loaded = time.Now().Add(-day)
+					env.g.db.mu.Unlock()
+				} else {
+					at := recent.Add(-9 * day)
+					if cause == "future" {
+						at = time.Now().Add(day)
+					}
+					fmt.Fprintf(&page, `{"Path":"example.org/other","Version":"v1.0.0","Timestamp":%q}`+"\n", ago(0))
+					fmt.Fprintf(&page, `{"Path":%q,"Version":"v1.0.0","Timestamp":%q}`, providerModule, at.Format(time.RFC3339Nano))
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(&page)}, nil
+			})}
+			status, got := env.get(providerPath + tail)
+			if status != 503 || env.lastRecord().Served || !strings.Contains(got, cause) {
+				t.Errorf("%s on %s: %d %q", cause, tail, status, got)
+			}
+			ix.mu.RLock()
+			if cause != "advisory data" && (!ix.last.Equal(recent) || !ix.polled.Equal(polled) || len(ix.seen) != 1 || !ix.seen[providerModule+"@v1.0.0"].Equal(recent)) {
+				t.Errorf("%s on %s changed the cursor, poll time or entries", cause, tail)
+			}
+			ix.mu.RUnlock()
+		}
+	}
+}
+
+func TestPinnedFileRejectedReservationsLeaveRoom(t *testing.T) {
+	g := &gateway{pinLimit: 1024}
+	active := pinBuffer{g: g}
+	if _, err := active.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	var group sync.WaitGroup
+	for range 2 {
+		group.Go(func() {
+			other := pinBuffer{g: g}
+			full := make([]byte, g.pinLimit)
+			<-start
+			for range full {
+				if n, err := other.Write(full); err != errPinBusy || n != 0 || g.pinBytes.Load() > g.pinLimit {
+					t.Errorf("failed reservation changed capacity: %d %v", n, err)
+					return
+				}
+			}
+		})
+	}
+	close(start)
+	for i := int64(1); i < g.pinLimit; i++ {
+		if _, err := active.Write([]byte{1}); err != nil {
+			t.Errorf("byte %d should fit: %v", i+1, err)
+			break
+		}
+	}
+	group.Wait()
+	if got := g.pinBytes.Load(); got != g.pinLimit {
+		t.Errorf("reserved %d bytes, want %d", got, g.pinLimit)
 	}
 }
