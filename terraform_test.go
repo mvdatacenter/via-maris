@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -139,6 +140,91 @@ func TestTerraformRejectsBadPinsAndMissingArchives(t *testing.T) {
 		}
 		if rec := env.lastRecord(); rec.Served || !strings.Contains(rec.Reason, c.reason) {
 			t.Errorf("archive failure: %+v", rec)
+		}
+	}
+}
+
+func TestTerraformOversizedArchive(t *testing.T) {
+	env := terraformEnv(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", fmt.Sprint(maxPinnedBytes+1))
+		fmt.Fprint(w, "oversized")
+	}), "linux_amd64")
+	status, got := env.get(providerPath + "1.0.0/linux_amd64.zip")
+	if status != 403 || strings.Contains(got, "oversized") || !strings.Contains(env.lastRecord().Reason, "larger than") {
+		t.Fatalf("declared size: %d %q", status, got)
+	}
+}
+
+type overlapWriter struct {
+	*httptest.ResponseRecorder
+	duringWrite func()
+}
+
+func (w overlapWriter) Write(p []byte) (int, error) {
+	w.duringWrite()
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestTerraformSharedArchiveLimit(t *testing.T) {
+	body := providerZip(t)
+	env := terraformEnv(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.(http.Flusher).Flush()
+		w.Write(body)
+	}), "linux_amd64")
+	path := providerPath + "1.0.0/linux_amd64.zip"
+	env.g.pinLimit = int64(len(body) - 1)
+	if status, got := env.get(path); status != 403 || strings.Contains(got, "test provider") || !strings.Contains(env.lastRecord().Reason, "larger than") {
+		t.Fatalf("chunked oversized ZIP: %d %q", status, got)
+	}
+	env.g.pinLimit++
+	out := httptest.NewRecorder()
+	overlapped := false
+	env.g.handler().ServeHTTP(overlapWriter{out, func() {
+		overlapped = true
+		status, got := env.get(path)
+		if status != 503 || strings.Contains(got, "test provider") || env.lastRecord().Served || !strings.Contains(env.lastRecord().Reason, "other downloads") {
+			t.Fatalf("overlapping ZIP: %d %q", status, got)
+		}
+	}}, httptest.NewRequest(http.MethodGet, path, nil))
+	if !overlapped || out.Code != 200 || !bytes.Equal(out.Body.Bytes(), body) || env.g.pinBytes.Load() != 0 {
+		t.Fatalf("at the size limit: %d %q, %d bytes retained", out.Code, out.Body, env.g.pinBytes.Load())
+	}
+	if status, got := env.get(path); status != 200 || got != string(body) {
+		t.Fatalf("after release: %d %q", status, got)
+	}
+}
+
+type indexTransport func(*http.Request) (*http.Response, error)
+
+func (f indexTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestTerraformIndexRefreshDeadline(t *testing.T) {
+	for _, tail := range []string{"index.json", "1.0.0.json", "1.0.0/linux_amd64.zip"} {
+		env := terraformEnv(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			t.Error("fetched after an incomplete refresh")
+		}), "linux_amd64")
+		ix := env.g.goIdx["go"]
+		var first time.Time
+		var calls atomic.Int32
+		ix.client = &http.Client{Transport: indexTransport(func(req *http.Request) (*http.Response, error) {
+			deadline, ok := req.Context().Deadline()
+			if !ok || time.Until(deadline) > ix.maxAge {
+				t.Errorf("%s: missing overall index deadline", tail)
+			}
+			if calls.Add(1) == 1 {
+				first = deadline
+				line := fmt.Sprintf(`{"Path":"example.org/other","Version":"v1.0.0","Timestamp":%q}`+"\n", ago(day))
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(strings.Repeat(line, indexPage)))}, nil
+			}
+			if !deadline.Equal(first) {
+				t.Errorf("%s: deadline moved between pages", tail)
+			}
+			return nil, fmt.Errorf("index interrupted")
+		})}
+		if status, got := env.get(providerPath + tail); status != 503 || calls.Load() != 2 || env.lastRecord().Served {
+			t.Fatalf("%s: %d %q, %d pages", tail, status, got, calls.Load())
 		}
 	}
 }
@@ -285,6 +371,38 @@ func TestTerraformSelectsArchiveByReleaseAndPlatform(t *testing.T) {
 			}
 			if code, data := env.get(providerPath + archive.URL); code != 200 || data != strings.TrimPrefix(pin.URL, origin.URL) || env.lastRecord().Version != p.ModuleVersion {
 				t.Fatalf("download for %s: %d %q", pin.URL, code, data)
+			}
+		}
+	}
+}
+
+func TestTerraformUsesLatestPublicationAcrossGoVersions(t *testing.T) {
+	env := terraformEnv(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("fetched inside the hold")
+	}), "linux_amd64")
+	p := &env.g.cfg.Upstreams[0].Terraform[0]
+	p.Version, p.ModuleVersion = "2.0.0", "v2.0.0+incompatible"
+	ix := env.g.goIdx["go"]
+	recent := time.Now().UTC().Add(-day)
+	older := recent.Add(-9 * day)
+	for _, tc := range []struct {
+		name                 string
+		release, tag, legacy time.Time
+	}{
+		{"release", recent, older, older},
+		{"tag", older, recent, older},
+		{"legacy", older, older, recent},
+	} {
+		p.Published = tc.release
+		ix.mu.Lock()
+		ix.seen[p.Module+"@v2.0.0"] = tc.tag
+		ix.seen[p.Module+"@"+p.ModuleVersion] = tc.legacy
+		ix.mu.Unlock()
+		for _, tail := range []string{"2.0.0.json", "2.0.0/linux_amd64.zip"} {
+			status, got := env.get(providerPath + tail)
+			rec := env.lastRecord()
+			if status != 409 || !strings.Contains(got, "release-age hold") || rec.Served || rec.Published != recent.Format(time.RFC3339Nano) {
+				t.Fatalf("%s on %s: %d %q, %+v", tc.name, tail, status, got, rec)
 			}
 		}
 	}

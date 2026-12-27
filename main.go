@@ -12,6 +12,7 @@ import (
 	"runtime/debug"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -26,6 +27,8 @@ type gateway struct {
 	records    *recorder
 	goIdx      map[string]*goIndex
 	held       map[string]*heldFiles
+	pinLimit   int64
+	pinBytes   atomic.Int64
 	poms       *pomDates
 	ecosystems []string
 	byName     *byName
@@ -51,6 +54,7 @@ func newGateway(cfg *Config, client *http.Client, recordLog io.Writer) (*gateway
 		},
 		goIdx:    map[string]*goIndex{},
 		held:     map[string]*heldFiles{},
+		pinLimit: maxPinnedBytes,
 		poms:     &pomDates{at: map[string]time.Time{}},
 		stations: newWorkstationRoutes(),
 		upstream: newResponseTimes(),

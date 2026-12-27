@@ -106,8 +106,16 @@ func (ix *goIndex) read(ctx context.Context) error {
 // readRange returns the newest timestamp read even on an error, so a caller
 // can go on from there.
 func (ix *goIndex) readRange(ctx context.Context, from, until time.Time) (time.Time, error) {
+	if ix.maxAge > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, ix.maxAge)
+		defer cancel()
+	}
 	last := from
 	for {
+		if err := ctx.Err(); err != nil {
+			return last, err
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/index?limit=%d&since=%s", ix.base, indexPage, url.QueryEscape(last.UTC().Format(time.RFC3339Nano))), nil)
 		if err != nil {
 			return last, err
@@ -140,6 +148,9 @@ func (ix *goIndex) readRange(ctx context.Context, from, until time.Time) (time.T
 		}
 		resp.Body.Close()
 		if err := sc.Err(); err != nil {
+			return last, err
+		}
+		if err := ctx.Err(); err != nil {
 			return last, err
 		}
 		if len(page) == indexPage && !pageLast.After(last) {
