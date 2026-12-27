@@ -80,25 +80,26 @@ type terraformArchive struct {
 	Hashes []string `json:"hashes"`
 }
 
-func (p TerraformRelease) firstSeen(ix *goIndex) (time.Time, bool) {
+func (p TerraformRelease) indexDates(ix *goIndex) (time.Time, bool) {
 	tag := strings.TrimSuffix(p.ModuleVersion, "+incompatible")
-	first, ok := ix.firstSeen(p.Module, tag)
-	if legacy, found := ix.firstSeen(p.Module, tag+"+incompatible"); found && legacy.After(first) {
-		return legacy, true
+	plain, hasPlain := ix.firstSeen(p.Module, tag)
+	legacy, hasLegacy := ix.firstSeen(p.Module, tag+"+incompatible")
+	if legacy.After(plain) {
+		plain = legacy
 	}
-	return first, ok
+	return plain, hasPlain && hasLegacy
 }
 
 func (p TerraformRelease) check(g *gateway, up *Upstream, ix *goIndex, refresh func() error) (verdict, int) {
 	if why := g.goUnavailable(ix); why != "" {
 		return verdict{Reason: why}, http.StatusServiceUnavailable
 	}
-	first, found := p.firstSeen(ix)
-	if !found {
+	first, complete := p.indexDates(ix)
+	if !complete {
 		if err := refresh(); err != nil {
 			return verdict{Reason: "could not refresh the Go index: " + err.Error()}, http.StatusServiceUnavailable
 		}
-		first, _ = p.firstSeen(ix)
+		first, _ = p.indexDates(ix)
 	}
 	when := p.Published
 	if first.After(when) {
@@ -145,8 +146,8 @@ func (g *gateway) terraform(w http.ResponseWriter, r *http.Request, up *Upstream
 			g.servePin(w, r, up, pin, p.Module, p.ModuleVersion, vd)
 			return
 		}
-		g.record(r, up, kind, p.Module, p.ModuleVersion, vd)
 		if !vd.Served {
+			g.record(r, up, kind, p.Module, p.ModuleVersion, vd)
 			http.Error(w, refusal(address, p.Version, vd), status)
 			return
 		}
@@ -154,8 +155,7 @@ func (g *gateway) terraform(w http.ResponseWriter, r *http.Request, up *Upstream
 		for _, a := range p.Archives {
 			archives[a.Name] = terraformArchive{p.archiveURL(a), []string{"zh:" + a.SHA256}}
 		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"archives": archives})
+		g.sendTerraform(w, r, up, p.Module, p.ModuleVersion, vd, map[string]any{"archives": archives})
 		return
 	}
 	g.record(r, up, "missing", address, "", verdict{Reason: "no matching Terraform release or platform"})
@@ -191,7 +191,18 @@ func (g *gateway) terraformIndex(w http.ResponseWriter, r *http.Request, up *Ups
 		http.NotFound(w, r)
 		return
 	}
-	g.record(r, up, "metadata", address, "", verdict{Served: true, Reason: fmt.Sprintf("%d of %d versions refused", total-len(versions), total)})
+	vd := verdict{Served: true, Reason: fmt.Sprintf("%d of %d versions refused", total-len(versions), total)}
+	g.sendTerraform(w, r, up, address, "", vd, map[string]any{"versions": versions})
+}
+
+func (g *gateway) sendTerraform(w http.ResponseWriter, r *http.Request, up *Upstream, pkg, ver string, vd verdict, response map[string]any) {
+	data, err := json.Marshal(response)
+	if err != nil {
+		vd.Served, vd.Reason = false, "cannot encode Terraform metadata: "+err.Error()
+		g.record(r, up, "metadata", pkg, ver, vd)
+		http.Error(w, vd.Reason, http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"versions": versions})
+	g.sendChecked(w, r, up, "metadata", pkg, ver, vd, data)
 }

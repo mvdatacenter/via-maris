@@ -109,14 +109,31 @@ func (g *gateway) servePin(w http.ResponseWriter, r *http.Request, up *Upstream,
 	case hex.EncodeToString(sum.Sum(nil)) != f.SHA256:
 		vd.Served, vd.Reason = false, fmt.Sprintf("its bytes hash to sha256:%x, not the pinned sha256:%s", sum.Sum(nil), f.SHA256)
 	}
-	g.record(r, up, "artifact", pkg, ver, vd)
 	if !vd.Served {
+		g.record(r, up, "artifact", pkg, ver, vd)
 		refuse(w, fmt.Sprintf("via-maris refused %s: %s", pkg, vd.Reason), false)
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Length", strconv.Itoa(buf.body.Len()))
-	w.Write(buf.body.Bytes())
+	g.sendChecked(w, r, up, "artifact", pkg, ver, vd, buf.body.Bytes())
+}
+
+func (g *gateway) sendChecked(w http.ResponseWriter, r *http.Request, up *Upstream, kind, pkg, ver string, vd verdict, data []byte) {
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	if r.Method == http.MethodHead {
+		kind = "metadata"
+		w.WriteHeader(http.StatusOK)
+	} else {
+		n, err := w.Write(data)
+		if err == nil && n != len(data) {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			vd.Served = false
+			vd.Reason = fmt.Sprintf("write to client failed after %d of %d bytes: %v", n, len(data), err)
+		}
+	}
+	g.record(r, up, kind, pkg, ver, vd)
 }
 
 var (

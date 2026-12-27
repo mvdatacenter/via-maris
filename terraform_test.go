@@ -511,3 +511,91 @@ func TestTerraformConfigAndProxy(t *testing.T) {
 		t.Fatalf("missing proxy refusals: %v %v", set, err)
 	}
 }
+
+func TestTerraformRefreshesMissingGoSpelling(t *testing.T) {
+	for _, tc := range []struct{ cached, missing string }{
+		{"v2.0.0", "v2.0.0+incompatible"},
+		{"v2.0.0+incompatible", "v2.0.0"},
+	} {
+		for _, tail := range []string{"index.json", "2.0.0.json", "2.0.0/linux_amd64.zip"} {
+			env := terraformEnv(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("fetched despite a newly indexed alternate version")
+			}), "linux_amd64")
+			up := &env.g.cfg.Upstreams[0]
+			up.Terraform = up.Terraform[:1]
+			p := &up.Terraform[0]
+			p.Version, p.ModuleVersion = "2.0.0", tc.cached
+			ix := env.g.goIdx["go"]
+			ix.mu.Lock()
+			ix.seen[providerModule+"@"+tc.cached] = p.Published
+			ix.mu.Unlock()
+			index := newFakeGoProxy(t)
+			recent := time.Now().UTC().Add(-day)
+			index.versions[providerModule+"@"+tc.missing] = recent
+			ix.base = index.index.URL
+			status, got := env.get(providerPath + tail)
+			if tail == "index.json" {
+				if status != 200 || strings.TrimSpace(got) != `{"versions":{}}` {
+					t.Errorf("cached %s: %d %s", tc.cached, status, got)
+				}
+			} else if rec := env.lastRecord(); status != 409 || rec.Served || rec.Version != tc.cached || rec.Published != recent.Format(time.RFC3339Nano) {
+				t.Errorf("cached %s on %s: %d %+v", tc.cached, tail, status, rec)
+			}
+		}
+	}
+}
+
+type interruptedWriter struct {
+	http.ResponseWriter
+	n   int
+	err error
+}
+
+func (w interruptedWriter) Write([]byte) (int, error) { return w.n, w.err }
+
+func TestTerraformRecordsOnlyCompleteResponses(t *testing.T) {
+	body := providerZip(t)
+	env := terraformEnv(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write(body)
+	}), "linux_amd64")
+	pin := env.g.cfg.Upstreams[0].Terraform[0].Archives[0]
+	files := newTestEnv(t, Upstream{Name: "files", Ecosystem: "files", Pinned: []PinnedFile{pin}})
+	for _, tc := range []struct {
+		e          *testEnv
+		path, kind string
+	}{
+		{env, providerPath + "index.json", "metadata"},
+		{env, providerPath + "1.0.0.json", "metadata"},
+		{env, providerPath + "1.0.0/linux_amd64.zip", "artifact"},
+		{files, "/files/" + pin.Name, "artifact"},
+	} {
+		h := tc.e.g.handler()
+		for _, w := range []interruptedWriter{
+			{httptest.NewRecorder(), 0, io.ErrClosedPipe},
+			{httptest.NewRecorder(), 1, io.ErrClosedPipe},
+			{httptest.NewRecorder(), 1, nil},
+		} {
+			before := tc.e.g.records.served.Load()
+			h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, tc.path, nil))
+			rec := tc.e.lastRecord()
+			if rec.Served || rec.Kind != tc.kind || !strings.Contains(rec.Reason, "client") || tc.e.g.records.served.Load() != before || tc.e.g.pinBytes.Load() != 0 {
+				t.Errorf("interrupted %s after %d bytes: %+v", tc.path, w.n, rec)
+			}
+		}
+		out := httptest.NewRecorder()
+		h.ServeHTTP(out, httptest.NewRequest(http.MethodHead, tc.path, nil))
+		if rec := tc.e.lastRecord(); rec.Kind != "metadata" || !rec.Served || out.Body.Len() != 0 || out.Header().Get("Content-Length") == "" {
+			t.Errorf("HEAD %s: %+v", tc.path, rec)
+		}
+	}
+}
+
+func TestTerraformMetadataEncodingFailure(t *testing.T) {
+	env := terraformEnv(t, http.NotFoundHandler(), "linux_amd64")
+	res := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, providerPath+"index.json", nil)
+	env.g.sendTerraform(res, req, &env.g.cfg.Upstreams[0], providerAddress, "", verdict{Served: true}, map[string]any{"versions": make(chan int)})
+	if rec := env.lastRecord(); res.Code != 500 || rec.Served || rec.Kind != "metadata" || !strings.Contains(rec.Reason, "cannot encode") {
+		t.Errorf("invalid metadata: %d %+v", res.Code, rec)
+	}
+}

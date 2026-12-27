@@ -78,7 +78,7 @@ provider_installation {
 }
 ```
 
-Run `terraform init` with the original provider addresses. The mirror checks the Go advisory list and hold for the version index, the platform list and each ZIP request. When a module version is absent from the current Go index window, the mirror refreshes the index before serving it. The hold starts at the later of the configured publication time and the module version's first appearance in that window.
+Run `terraform init` with the original provider addresses. The mirror checks the Go advisory list and hold for the version index, the platform list and each ZIP request. If the Go index window lacks either the plain tag or its `+incompatible` form, the mirror refreshes the index. The hold starts at the latest of the configured publication time and the first appearance of each form in that window.
 
 The archive URL stays on the mirror. Terraform gets a `zh:` checksum and the gateway verifies the entire ZIP before it sends any bytes. The gateway records downloads under the Go module and version so the re-check can track their use.
 
