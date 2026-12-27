@@ -4,6 +4,8 @@
 
 A version listed as malicious in published advisory data is refused, and so is a version younger than a configured release-age hold unless the configuration carries an exception for it. The refusal names the package, the version, and the advisory or age that refused it. When the gateway cannot run a check, the install is refused.
 
+A Go upstream can also serve a [Terraform provider network mirror](docs/configuration.md#terraform-provider-network-mirror). It lists approved provider releases and checks each requested ZIP against both the current policy and its configured SHA-256 digest.
+
 `via-maris recheck` runs the same check over what is already in use. It reads every lockfile in an organization's repositories, alerts on each locked version now listed as malicious, and writes the list of versions in use, so a fix for one of them passes the hold.
 
 `via-maris egress-observe` counts unlisted DNS requests and outbound connections before and after Cilium starts enforcing an egress policy.

@@ -74,22 +74,23 @@ type PinnedFile struct {
 }
 
 type Upstream struct {
-	Name          string        `json:"name"`
-	Ecosystem     string        `json:"ecosystem"`
-	URL           string        `json:"url"`
-	Files         string        `json:"files"`
-	Index         string        `json:"index"`
-	SumDB         string        `json:"sumdb"`
-	IndexPoll     Duration      `json:"indexPoll"`
-	IndexMaxAge   Duration      `json:"indexMaxAge"`
-	IndexSnapshot string        `json:"indexSnapshot"`
-	Hold          Duration      `json:"hold"`
-	Advisories    string        `json:"advisories"`
-	Exceptions    []Exception   `json:"exceptions"`
-	PackageHolds  []PackageHold `json:"packageHolds"`
-	Pinned        []PinnedFile  `json:"pinned"`
-	Held          string        `json:"held"`
-	Hosts         []string      `json:"hosts"`
+	Name          string             `json:"name"`
+	Ecosystem     string             `json:"ecosystem"`
+	URL           string             `json:"url"`
+	Files         string             `json:"files"`
+	Index         string             `json:"index"`
+	SumDB         string             `json:"sumdb"`
+	IndexPoll     Duration           `json:"indexPoll"`
+	IndexMaxAge   Duration           `json:"indexMaxAge"`
+	IndexSnapshot string             `json:"indexSnapshot"`
+	Hold          Duration           `json:"hold"`
+	Advisories    string             `json:"advisories"`
+	Exceptions    []Exception        `json:"exceptions"`
+	PackageHolds  []PackageHold      `json:"packageHolds"`
+	Pinned        []PinnedFile       `json:"pinned"`
+	Terraform     []TerraformRelease `json:"terraform,omitempty"`
+	Held          string             `json:"held"`
+	Hosts         []string           `json:"hosts"`
 }
 
 func ownedNamespace(eco, prefix string) bool {
@@ -455,6 +456,9 @@ func (u *Upstream) validate(seen map[string]bool) error {
 	}
 	seen[u.Name] = true
 	where := "upstream " + u.Name
+	if err := u.validateTerraform(); err != nil {
+		return fmt.Errorf("%s: %w", where, err)
+	}
 	needURL := func(field, v string) error {
 		if !httpURL(v) {
 			return fmt.Errorf("%s: %s must be an http(s) URL without a trailing slash", where, field)

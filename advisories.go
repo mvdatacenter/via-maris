@@ -50,7 +50,7 @@ type advisory struct {
 }
 
 func (a *advisory) affects(eco, v string) bool {
-	if a.Versions[v] {
+	if a.Versions[v] || eco == "Go" && a.Versions[strings.TrimPrefix(v, "v")] {
 		return true
 	}
 	for _, r := range a.Ranges {

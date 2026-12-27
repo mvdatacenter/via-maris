@@ -39,36 +39,46 @@ func (g *gateway) pinned(w http.ResponseWriter, r *http.Request, up *Upstream) {
 		h.serve(w, r, f)
 		return
 	}
-	digest := "sha256:" + f.SHA256
+	g.servePin(w, r, up, f, name, "sha256:"+f.SHA256, verdict{Served: true})
+}
+
+func (g *gateway) servePin(w http.ResponseWriter, r *http.Request, up *Upstream, f *PinnedFile, pkg, ver string, vd verdict) {
+	failed := func(reason string) {
+		g.record(r, up, "artifact", pkg, ver, verdict{Reason: reason, Published: vd.Published})
+	}
 	resp, err := g.fetch(r.Context(), f.URL, "")
 	if err != nil {
+		failed("the pinned file could not be fetched")
 		upstreamError(w, err)
 		return
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		upstreamStatus(w, resp.StatusCode, name)
+		failed(fmt.Sprintf("the upstream answered %d", resp.StatusCode))
+		if resp.StatusCode < http.StatusBadRequest {
+			http.Error(w, fmt.Sprintf("via-maris: unexpected status %d for %s", resp.StatusCode, pkg), http.StatusBadGateway)
+			return
+		}
+		upstreamStatus(w, resp.StatusCode, pkg)
 		return
 	}
 	var body bytes.Buffer
 	sum := sha256.New()
 	n, err := io.Copy(io.MultiWriter(&body, sum), io.LimitReader(resp.Body, maxPinnedBytes+1))
 	if err != nil {
+		failed("the pinned file could not be read")
 		upstreamError(w, err)
 		return
 	}
-	var vd verdict
 	switch got := hex.EncodeToString(sum.Sum(nil)); {
 	case n > maxPinnedBytes:
-		vd = verdict{Served: false, Reason: fmt.Sprintf("the file is larger than %d bytes", maxPinnedBytes)}
+		vd.Served, vd.Reason = false, fmt.Sprintf("the file is larger than %d bytes", maxPinnedBytes)
 	case got != f.SHA256:
-		vd = verdict{Served: false, Reason: fmt.Sprintf("its bytes hash to sha256:%s, not the pinned %s", got, digest)}
-	default:
-		vd = verdict{Served: true}
+		vd.Served, vd.Reason = false, fmt.Sprintf("its bytes hash to sha256:%s, not the pinned sha256:%s", got, f.SHA256)
 	}
-	g.record(r, up, "artifact", name, digest, vd)
+	g.record(r, up, "artifact", pkg, ver, vd)
 	if !vd.Served {
-		refuse(w, fmt.Sprintf("via-maris refused %s: %s", name, vd.Reason), false)
+		refuse(w, fmt.Sprintf("via-maris refused %s: %s", pkg, vd.Reason), false)
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")

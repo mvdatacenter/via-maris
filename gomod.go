@@ -371,8 +371,26 @@ func (g *gateway) goPublished(ctx context.Context, up *Upstream, ix *goIndex, mo
 	return time.Time{}, false, fmt.Errorf("cached-only answered %s", resp.Status)
 }
 
+func (g *gateway) goReady(w http.ResponseWriter, r *http.Request, up *Upstream, ix *goIndex, pkg string) bool {
+	why := ix.notReady()
+	if why == "" {
+		why = g.advisoriesUnusable(up.Ecosystem)
+	}
+	if why == "" {
+		return true
+	}
+	vd := verdict{Reason: why}
+	g.record(r, up, "metadata", pkg, "", vd)
+	http.Error(w, refusal(pkg, "*", vd), http.StatusServiceUnavailable)
+	return false
+}
+
 func (g *gateway) gomod(w http.ResponseWriter, r *http.Request, up *Upstream, ix *goIndex) {
 	rest := strings.TrimPrefix(r.URL.Path, "/"+up.Name+"/")
+	if sub, ok := strings.CutPrefix(rest, "terraform/"); ok && len(up.Terraform) != 0 {
+		g.terraform(w, r, up, ix, sub)
+		return
+	}
 	if sub, ok := strings.CutPrefix(rest, "sumdb/"); ok {
 		// The go command names the database by host alone.
 		host, p, _ := strings.Cut(sub, "/")
@@ -393,18 +411,7 @@ func (g *gateway) gomod(w http.ResponseWriter, r *http.Request, up *Upstream, ix
 		http.NotFound(w, r)
 		return
 	}
-	if why := ix.notReady(); why != "" {
-		vd := verdict{Served: false, Reason: why}
-		g.record(r, up, "metadata", mod, "", vd)
-		http.Error(w, refusal(mod, "*", vd), http.StatusServiceUnavailable)
-		return
-	}
-	if why := g.advisoriesUnusable(up.Ecosystem); why != "" {
-		// Advisory data that is missing or stale refuses the listings too,
-		// rather than leaving them empty with no reason.
-		vd := verdict{Served: false, Reason: why}
-		g.record(r, up, "metadata", mod, "", vd)
-		http.Error(w, refusal(mod, "*", vd), http.StatusServiceUnavailable)
+	if !g.goReady(w, r, up, ix, mod) {
 		return
 	}
 	switch {
