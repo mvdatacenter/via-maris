@@ -65,7 +65,7 @@ The checks differ by front end:
 Add a `terraform` list to a Go upstream. Each entry pairs one provider release with the Go module that built it. The [example configuration](../config.example.json) takes the provider's `module` from [its go.mod](https://github.com/hashicorp/terraform-provider-random/blob/v3.7.2/go.mod), `version` and `published` from [its release](https://github.com/hashicorp/terraform-provider-random/releases/tag/v3.7.2) and the Linux archive's `sha256` from [the publisher's checksums](https://releases.hashicorp.com/terraform-provider-random/3.7.2/terraform-provider-random_3.7.2_SHA256SUMS).
 
 - Use the full `hostname/namespace/type` as `address`, the release version without a leading `v` or build metadata as `version` and an RFC 3339 publication time as `published`. The module tag must be `v` followed by the provider version.
-- Give each entry one or more `archives`. Each has a unique `name` such as `linux_amd64`, its download `url` and a lower-case hex `sha256`. The web proxy refuses the registry and archive hosts. A provider archive cannot set `allowWebProxy` to true.
+- Give each entry one or more `archives`. Each has a unique `name` such as `linux_amd64`, an HTTP or HTTPS download `url` and a lower-case hex `sha256`. Use a URL without credentials, a query or a fragment. Leave `allowWebProxy` false for provider archives. The web proxy refuses the registry and archive hosts.
 
 Expose `/<upstream>/terraform/` on the main listener through a trusted HTTPS reverse proxy. Point Terraform's CLI configuration (`~/.terraformrc` or `TF_CLI_CONFIG_FILE`) at that [network mirror](https://developer.hashicorp.com/terraform/internals/provider-network-mirror-protocol). Keep the trailing slash and omit `direct` so the client uses only the mirror. For the example Go upstream, use
 
@@ -79,7 +79,9 @@ provider_installation {
 
 Run `terraform init` with the original provider addresses. The mirror checks the Go advisory list and hold for the version index, the platform list and each ZIP request. It starts the hold at the later of the configured publication time and the module's first appearance in the current Go index window. The archive URL stays on the mirror. Terraform gets a `zh:` checksum and the gateway verifies the entire ZIP before it sends any bytes. The gateway records downloads under the Go module and tag so the re-check can track their use.
 
-Terraform can report that a provider is missing when every version was refused. Read `<mirror-url>/<address>/<version>.json` for the reason. A policy refusal returns 409, an unknown release returns 404 and a stale index or advisory export returns 503. The gateway also logs each refusal. Run `VIA_MARIS_TERRAFORM=/path/to/terraform go test -run '^TestTerraformInit$' .` to exercise a fresh install, a locked install and a refusal against a local HTTPS mirror.
+Terraform can report that a provider is missing when every version was refused. Read `<mirror-url>/<address>/<version>.json` for the reason. A policy refusal returns 409, an unknown release returns 404 and a stale index or advisory export returns 503. The gateway also logs each refusal.
+
+Run `VIA_MARIS_TERRAFORM=/path/to/terraform go test -run '^TestTerraformInit$' .` to exercise a fresh install, a locked install and a refusal against a local HTTPS mirror. On macOS and Windows, use Terraform built with [Go 1.27 or later](https://pkg.go.dev/crypto/x509#SystemCertPool) so the CLI trusts the test certificate through `SSL_CERT_FILE`.
 
 ## apt by its own names
 

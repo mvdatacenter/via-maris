@@ -141,6 +141,33 @@ func TestTerraformRejectsBadPinsAndMissingArchives(t *testing.T) {
 	}
 }
 
+func TestTerraformRecordsInterruptedDownloads(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		origin       http.HandlerFunc
+	}{
+		{"disconnect", "could not be fetched", func(http.ResponseWriter, *http.Request) {
+			panic(http.ErrAbortHandler)
+		}},
+		{"short body", "could not be read", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "10")
+			fmt.Fprint(w, "short")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := terraformEnv(t, tc.origin, "linux_amd64")
+			status, got := env.get(providerPath + "1.0.0/linux_amd64.zip")
+			if status != http.StatusBadGateway || strings.Contains(got, "short") {
+				t.Fatalf("interrupted download: %d %q", status, got)
+			}
+			rec := env.lastRecord()
+			if rec.Served || rec.Kind != "artifact" || rec.Package != providerModule || rec.Version != "v1.0.0" || rec.Published == "" || !strings.Contains(rec.Reason, tc.reason) {
+				t.Errorf("interrupted download: %+v", rec)
+			}
+		})
+	}
+}
+
 func TestTerraformHoldsFromTheLaterDateAndFailsClosed(t *testing.T) {
 	env := terraformEnv(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Error("fetched a refused artifact")
@@ -181,37 +208,59 @@ func TestTerraformHoldsFromTheLaterDateAndFailsClosed(t *testing.T) {
 
 func TestTerraformConfigAndProxy(t *testing.T) {
 	setExampleKeys(t)
+	reject := func(t *testing.T, edit func(map[string]any)) {
+		t.Helper()
+		path := writeVariant(t, edit)
+		if _, err := loadConfig(path); err == nil {
+			t.Fatal("accepted invalid release")
+		}
+		if _, err := loadRefusedSet(path, "unfronted-registries.example.json"); err == nil {
+			t.Fatal("proxy accepted invalid release")
+		}
+	}
+	t.Run("empty list", func(t *testing.T) {
+		reject(t, func(c map[string]any) { upstreamAt(c, 2)["terraform"] = []any{} })
+	})
+	t.Run("non-Go upstream", func(t *testing.T) {
+		reject(t, func(c map[string]any) { upstreamAt(c, 0)["terraform"] = upstreamAt(c, 2)["terraform"] })
+	})
+	t.Run("duplicate release", func(t *testing.T) {
+		reject(t, func(c map[string]any) {
+			up := upstreamAt(c, 2)
+			p := up["terraform"].([]any)[0]
+			up["terraform"] = []any{p, p}
+		})
+	})
+	archive := func(p map[string]any) map[string]any { return p["archives"].([]any)[0].(map[string]any) }
 	for name, edit := range map[string]func(map[string]any){
 		"missing module":    func(p map[string]any) { delete(p, "module") },
+		"invalid module":    func(p map[string]any) { p["module"] = "example.org/../bad" },
 		"bad address":       func(p map[string]any) { p["address"] = "registry.example/../bad" },
 		"bad version":       func(p map[string]any) { p["version"] = "1.0.0/other" },
+		"module tag":        func(p map[string]any) { p["version"] = "v1.0.0" },
+		"build metadata":    func(p map[string]any) { p["version"] = "1.0.0+build" },
 		"undated":           func(p map[string]any) { delete(p, "published") },
+		"malformed date":    func(p map[string]any) { p["published"] = "yesterday" },
 		"no archives":       func(p map[string]any) { p["archives"] = []any{} },
-		"repeated platform": func(p map[string]any) { a := p["archives"].([]any)[0]; p["archives"] = []any{a, a} },
-		"bad platform":      func(p map[string]any) { p["archives"].([]any)[0].(map[string]any)["name"] = "../linux_amd64" },
-		"bad url":           func(p map[string]any) { p["archives"].([]any)[0].(map[string]any)["url"] = "file:///tmp/file" },
-		"missing digest":    func(p map[string]any) { delete(p["archives"].([]any)[0].(map[string]any), "sha256") },
-		"direct archive":    func(p map[string]any) { p["archives"].([]any)[0].(map[string]any)["allowWebProxy"] = true },
+		"repeated platform": func(p map[string]any) { p["archives"] = []any{archive(p), archive(p)} },
+		"bad platform":      func(p map[string]any) { archive(p)["name"] = "../linux_amd64" },
+		"bad url":           func(p map[string]any) { archive(p)["url"] = "file:///tmp/file" },
+		"malformed url":     func(p map[string]any) { archive(p)["url"] = "https://example.org/%zz" },
+		"missing host":      func(p map[string]any) { archive(p)["url"] = "https://:443/cloud.zip" },
+		"credentials":       func(p map[string]any) { archive(p)["url"] = "https://user:example@example.org/cloud.zip" },
+		"query":             func(p map[string]any) { archive(p)["url"] = "https://example.org/cloud.zip?other" },
+		"empty query":       func(p map[string]any) { archive(p)["url"] = "https://example.org/cloud.zip?" },
+		"fragment":          func(p map[string]any) { archive(p)["url"] = "https://example.org/cloud.zip#other" },
+		"empty fragment":    func(p map[string]any) { archive(p)["url"] = "https://example.org/cloud.zip#" },
+		"missing digest":    func(p map[string]any) { delete(archive(p), "sha256") },
+		"bad digest":        func(p map[string]any) { archive(p)["sha256"] = strings.Repeat("A", 64) },
+		"direct archive":    func(p map[string]any) { archive(p)["allowWebProxy"] = true },
 	} {
 		t.Run(name, func(t *testing.T) {
-			path := writeVariant(t, func(c map[string]any) {
+			reject(t, func(c map[string]any) {
 				edit(upstreamAt(c, 2)["terraform"].([]any)[0].(map[string]any))
 			})
-			if _, err := loadConfig(path); err == nil {
-				t.Fatal("accepted invalid release")
-			}
-			if _, err := loadRefusedSet(path, "unfronted-registries.example.json"); err == nil {
-				t.Fatal("proxy accepted invalid release")
-			}
 		})
-	}
-	path := writeVariant(t, func(c map[string]any) {
-		up := upstreamAt(c, 2)
-		p := up["terraform"].([]any)[0]
-		up["terraform"] = []any{p, p}
-	})
-	if _, err := loadConfig(path); err == nil {
-		t.Fatal("accepted duplicate release")
 	}
 	set, err := loadRefusedSet("config.example.json", writeFile(t, t.TempDir(), "empty.json", `{"registries":[]}`))
 	if err != nil || set["registry.terraform.io"] == "" || set["releases.hashicorp.com"] == "" {

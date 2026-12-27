@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"debug/buildinfo"
 	"encoding/pem"
 	"fmt"
+	goversion "go/version"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,6 +21,23 @@ func TestTerraformInit(t *testing.T) {
 	bin := os.Getenv("VIA_MARIS_TERRAFORM")
 	if bin == "" {
 		t.Skip("set VIA_MARIS_TERRAFORM to the Terraform executable")
+	}
+	bin, err := exec.LookPath(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin, err = filepath.Abs(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		info, err := buildinfo.ReadFile(bin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if goversion.Compare(info.GoVersion, "go1.27") < 0 {
+			t.Fatalf("%s uses %s on %s. Run on Linux or use Terraform built with Go 1.27 or later to trust the test CA", bin, info.GoVersion, runtime.GOOS)
+		}
 	}
 	var downloads atomic.Int32
 	body := providerZip(t)
@@ -43,6 +62,7 @@ func TestTerraformInit(t *testing.T) {
 		cmd := exec.CommandContext(t.Context(), bin, append([]string{"init", "-no-color", "-input=false", "-backend=false"}, args...)...)
 		cmd.Dir = dir
 		cmd.Env = []string{"HOME=" + dir, "TF_CLI_CONFIG_FILE=" + cfg, "SSL_CERT_FILE=" + ca, "CHECKPOINT_DISABLE=1",
+			"SSL_CERT_DIR=" + t.TempDir(), "GODEBUG=x509sslcertoverrideplatform=1",
 			"TF_DATA_DIR=" + t.TempDir(), "HTTPS_PROXY=http://127.0.0.1:1", "GOMAXPROCS=8"}
 		return cmd.CombinedOutput()
 	}

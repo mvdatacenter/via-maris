@@ -57,7 +57,7 @@ func (u *Upstream) validateTerraform() error {
 			}
 			platforms[a.Name] = true
 			link, err := url.Parse(a.URL)
-			if err != nil || !httpURL(a.URL) || link.Hostname() == "" || link.User != nil || link.Fragment != "" || link.RawQuery != "" {
+			if err != nil || !httpURL(a.URL) || link.Hostname() == "" || link.User != nil || strings.ContainsAny(a.URL, "?#") {
 				return fmt.Errorf("%s %s needs an http(s) archive URL without credentials, a query or a fragment", key, a.Name)
 			}
 			if !hexDigest.MatchString(a.SHA256) || a.AllowWebProxy {
