@@ -258,24 +258,31 @@ func TestTerraformRecordsInterruptedDownloads(t *testing.T) {
 }
 
 func TestTerraformUpdatesTheIndexBeforeAdmission(t *testing.T) {
+	row := func(at string) string {
+		return fmt.Sprintf(`{"Path":%q,"Version":"v1.0.0","Timestamp":%q}`+"\n", providerModule, at)
+	}
 	for _, tc := range []struct {
-		name, entry string
-		status      int
+		name, entry, reason string
+		status              int
 	}{
-		{"new index entry", fmt.Sprintf(`{"Path":%q,"Version":"v1.0.0","Timestamp":%q}`, providerModule, ago(0)), 409},
-		{"broken index", "unavailable", 503},
-		{"bad entry", "{", 503},
-		{"incomplete entry", "{}", 503},
-		{"partial page", fmt.Sprintf(`{"Path":%q,"Version":"v1.0.0","Timestamp":%q}`+"\n{", providerModule, ago(0)), 503},
-		{"stalled page", strings.Repeat(fmt.Sprintf(`{"Path":"example.org/other","Version":"v1.0.0","Timestamp":%q}`+"\n", ago(10*day)), indexPage), 503},
-		{"oversized page", strings.Repeat(fmt.Sprintf(`{"Path":"example.org/other","Version":"v1.0.0","Timestamp":%q}`+"\n", ago(0)), indexPage+1), 503},
+		{"new index entry", row(ago(0)), "release-age hold", 409},
+		{"broken index", "unavailable", "502 Bad Gateway", 503},
+		{"bad entry", "{", "invalid Go index page", 503},
+		{"incomplete entry", "{}", "invalid Go index page", 503},
+		{"partial page", row(ago(0)) + "{", "invalid Go index page", 503},
+		{"stalled page", "", "page did not advance", 503},
+		{"oversized page", strings.Repeat(row(ago(0)), indexPage+1), "invalid Go index page", 503},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var polls atomic.Int32
-			index := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				polls.Add(1)
-				if tc.entry == "unavailable" {
+			index := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if polls.Add(1) > 1 || tc.entry == "unavailable" {
 					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				if tc.name == "stalled page" {
+					fmt.Fprint(w, strings.Repeat(row(r.URL.Query().Get("since")), indexPage))
+					return
 				}
 				fmt.Fprint(w, tc.entry)
 			}))
@@ -297,7 +304,7 @@ func TestTerraformUpdatesTheIndexBeforeAdmission(t *testing.T) {
 					if status != 200 || strings.TrimSpace(got) != `{"versions":{}}` {
 						t.Errorf("index: %d %q", status, got)
 					}
-				} else if status != tc.status || env.lastRecord().Served {
+				} else if status != tc.status || env.lastRecord().Served || !strings.Contains(got, tc.reason) {
 					t.Errorf("%s: %d %q", tail, status, got)
 				}
 				if strings.HasSuffix(tail, ".zip") {
