@@ -7,15 +7,17 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
 type TerraformRelease struct {
-	Address   string       `json:"address"`
-	Module    string       `json:"module"`
-	Version   string       `json:"version"`
-	Published time.Time    `json:"published"`
-	Archives  []PinnedFile `json:"archives"`
+	Address       string       `json:"address"`
+	Module        string       `json:"module"`
+	ModuleVersion string       `json:"moduleVersion"`
+	Version       string       `json:"version"`
+	Published     time.Time    `json:"published"`
+	Archives      []PinnedFile `json:"archives"`
 }
 
 var (
@@ -43,8 +45,13 @@ func (u *Upstream) validateTerraform() error {
 			return fmt.Errorf("terraform provider %s needs its Go module path", p.Address)
 		}
 		key := p.Address + "@" + p.Version
-		if _, ok := parseSemver(p.Version); !ok || !providerVersion.MatchString(p.Version) || seen[key] {
+		v, ok := parseSemver(p.Version)
+		if !ok || !providerVersion.MatchString(p.Version) || seen[key] {
 			return fmt.Errorf("invalid or repeated Terraform release %q", key)
+		}
+		tag := "v" + p.Version
+		if p.ModuleVersion != tag && !(v.nums[0] >= 2 && p.ModuleVersion == tag+"+incompatible") {
+			return fmt.Errorf("%s needs the matching Go moduleVersion for tag %s", key, tag)
 		}
 		seen[key] = true
 		if p.Published.IsZero() || len(p.Archives) == 0 {
@@ -73,13 +80,35 @@ type terraformArchive struct {
 	Hashes []string `json:"hashes"`
 }
 
-func (p TerraformRelease) check(g *gateway, up *Upstream, ix *goIndex) verdict {
+func (p TerraformRelease) firstSeen(ix *goIndex) (time.Time, bool) {
+	tag := strings.TrimSuffix(p.ModuleVersion, "+incompatible")
+	first, ok := ix.firstSeen(p.Module, tag)
+	if legacy, found := ix.firstSeen(p.Module, tag+"+incompatible"); found && legacy.After(first) {
+		return legacy, true
+	}
+	return first, ok
+}
+
+func (p TerraformRelease) check(g *gateway, up *Upstream, ix *goIndex, refresh func() error) (verdict, int) {
+	if why := g.goUnavailable(ix); why != "" {
+		return verdict{Reason: why}, http.StatusServiceUnavailable
+	}
+	first, found := p.firstSeen(ix)
+	if !found {
+		if err := refresh(); err != nil {
+			return verdict{Reason: "could not refresh the Go index: " + err.Error()}, http.StatusServiceUnavailable
+		}
+		first, _ = p.firstSeen(ix)
+	}
 	when := p.Published
-	v := "v" + p.Version
-	if first, ok := ix.firstSeen(p.Module, v); ok && first.After(when) {
+	if first.After(when) {
 		when = first
 	}
-	return g.check(up, p.Module, v, when)
+	vd := g.check(up, p.Module, p.ModuleVersion, when)
+	if !vd.Served {
+		return vd, http.StatusConflict
+	}
+	return vd, http.StatusOK
 }
 
 func (g *gateway) terraform(w http.ResponseWriter, r *http.Request, up *Upstream, ix *goIndex, rel string) {
@@ -90,9 +119,6 @@ func (g *gateway) terraform(w http.ResponseWriter, r *http.Request, up *Upstream
 		return
 	}
 	address, tail := strings.Join(parts[:3], "/"), parts[3]
-	if !g.goReady(w, r, up, ix, address) {
-		return
-	}
 	if tail == "index.json" {
 		g.terraformIndex(w, r, up, ix, address)
 		return
@@ -114,14 +140,14 @@ func (g *gateway) terraform(w http.ResponseWriter, r *http.Request, up *Upstream
 				continue
 			}
 		}
-		vd := p.check(g, up, ix)
+		vd, status := p.check(g, up, ix, func() error { return ix.read(r.Context()) })
 		if pin != nil && vd.Served {
-			g.servePin(w, r, up, pin, p.Module, "v"+p.Version, vd)
+			g.servePin(w, r, up, pin, p.Module, p.ModuleVersion, vd)
 			return
 		}
-		g.record(r, up, kind, p.Module, "v"+p.Version, vd)
+		g.record(r, up, kind, p.Module, p.ModuleVersion, vd)
 		if !vd.Served {
-			http.Error(w, refusal(address, p.Version, vd), http.StatusConflict)
+			http.Error(w, refusal(address, p.Version, vd), status)
 			return
 		}
 		archives := map[string]terraformArchive{}
@@ -142,17 +168,22 @@ func (p TerraformRelease) archiveURL(a PinnedFile) string {
 
 func (g *gateway) terraformIndex(w http.ResponseWriter, r *http.Request, up *Upstream, ix *goIndex, address string) {
 	versions := map[string]struct{}{}
+	refresh := sync.OnceValue(func() error { return ix.read(r.Context()) })
 	total := 0
 	for _, p := range up.Terraform {
 		if p.Address != address {
 			continue
 		}
 		total++
-		vd := p.check(g, up, ix)
+		vd, status := p.check(g, up, ix, refresh)
 		if vd.Served {
 			versions[p.Version] = struct{}{}
 		} else {
-			g.record(r, up, "metadata", p.Module, "v"+p.Version, vd)
+			g.record(r, up, "metadata", p.Module, p.ModuleVersion, vd)
+			if status == http.StatusServiceUnavailable {
+				http.Error(w, refusal(address, p.Version, vd), status)
+				return
+			}
 		}
 	}
 	if total == 0 {

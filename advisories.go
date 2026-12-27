@@ -50,8 +50,14 @@ type advisory struct {
 }
 
 func (a *advisory) affects(eco, v string) bool {
-	if a.Versions[v] || eco == "Go" && a.Versions[strings.TrimPrefix(v, "v")] {
+	if a.Versions[v] {
 		return true
+	}
+	if eco == "Go" {
+		base := strings.TrimSuffix(strings.TrimPrefix(v, "v"), "+incompatible")
+		if a.Versions[base] || a.Versions["v"+base] || a.Versions[base+"+incompatible"] || a.Versions["v"+base+"+incompatible"] {
+			return true
+		}
 	}
 	for _, r := range a.Ranges {
 		if r.Type != "GIT" && inRange(eco, r, v) {

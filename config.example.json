@@ -69,6 +69,7 @@
         {
           "address": "registry.terraform.io/hashicorp/random",
           "module": "github.com/terraform-providers/terraform-provider-random",
+          "moduleVersion": "v3.7.2",
           "version": "3.7.2",
           "published": "2025-04-22T11:54:14Z",
           "archives": [

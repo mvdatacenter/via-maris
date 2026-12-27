@@ -120,35 +120,41 @@ func (ix *goIndex) readRange(ctx context.Context, from, until time.Time) (time.T
 			resp.Body.Close()
 			return last, fmt.Errorf("GET %s: %s", req.URL, resp.Status)
 		}
-		n := 0
+		type entry struct {
+			Path, Version string
+			Timestamp     time.Time
+		}
+		var page []entry
 		pageLast := last
 		sc := bufio.NewScanner(resp.Body)
-		ix.mu.Lock()
 		for sc.Scan() {
-			var e struct {
-				Path, Version string
-				Timestamp     time.Time
+			var e entry
+			if len(page) == indexPage || json.Unmarshal(sc.Bytes(), &e) != nil || e.Path == "" || e.Version == "" || e.Timestamp.IsZero() {
+				resp.Body.Close()
+				return last, errors.New("invalid Go index page")
 			}
-			if json.Unmarshal(sc.Bytes(), &e) != nil {
-				continue
-			}
-			n++
-			k := e.Path + "@" + e.Version
-			if t, ok := ix.seen[k]; (!ok || e.Timestamp.Before(t)) && (ix.want == nil || ix.want[k]) {
-				ix.seen[k] = e.Timestamp
-			}
+			page = append(page, e)
 			if e.Timestamp.After(pageLast) {
 				pageLast = e.Timestamp
 			}
 		}
-		ix.mu.Unlock()
-		err = sc.Err()
 		resp.Body.Close()
-		if err != nil {
+		if err := sc.Err(); err != nil {
 			return last, err
 		}
+		if len(page) == indexPage && !pageLast.After(last) {
+			return last, errors.New("Go index page did not advance")
+		}
+		ix.mu.Lock()
+		for _, e := range page {
+			k := e.Path + "@" + e.Version
+			if t, ok := ix.seen[k]; (!ok || e.Timestamp.Before(t)) && (ix.want == nil || ix.want[k]) {
+				ix.seen[k] = e.Timestamp
+			}
+		}
+		ix.mu.Unlock()
 		last = pageLast
-		if n < indexPage || (!until.IsZero() && !last.Before(until)) {
+		if len(page) < indexPage || (!until.IsZero() && !last.Before(until)) {
 			return last, nil
 		}
 	}
@@ -371,18 +377,11 @@ func (g *gateway) goPublished(ctx context.Context, up *Upstream, ix *goIndex, mo
 	return time.Time{}, false, fmt.Errorf("cached-only answered %s", resp.Status)
 }
 
-func (g *gateway) goReady(w http.ResponseWriter, r *http.Request, up *Upstream, ix *goIndex, pkg string) bool {
-	why := ix.notReady()
-	if why == "" {
-		why = g.advisoriesUnusable(up.Ecosystem)
+func (g *gateway) goUnavailable(ix *goIndex) string {
+	if why := ix.notReady(); why != "" {
+		return why
 	}
-	if why == "" {
-		return true
-	}
-	vd := verdict{Reason: why}
-	g.record(r, up, "metadata", pkg, "", vd)
-	http.Error(w, refusal(pkg, "*", vd), http.StatusServiceUnavailable)
-	return false
+	return g.advisoriesUnusable("Go")
 }
 
 func (g *gateway) gomod(w http.ResponseWriter, r *http.Request, up *Upstream, ix *goIndex) {
@@ -411,7 +410,10 @@ func (g *gateway) gomod(w http.ResponseWriter, r *http.Request, up *Upstream, ix
 		http.NotFound(w, r)
 		return
 	}
-	if !g.goReady(w, r, up, ix, mod) {
+	if why := g.goUnavailable(ix); why != "" {
+		vd := verdict{Reason: why}
+		g.record(r, up, "metadata", mod, "", vd)
+		http.Error(w, refusal(mod, "*", vd), http.StatusServiceUnavailable)
 		return
 	}
 	switch {
