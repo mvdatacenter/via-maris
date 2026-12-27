@@ -115,25 +115,20 @@ func (g *gateway) servePin(w http.ResponseWriter, r *http.Request, up *Upstream,
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	g.sendChecked(w, r, up, "artifact", pkg, ver, vd, buf.body.Bytes())
-}
-
-func (g *gateway) sendChecked(w http.ResponseWriter, r *http.Request, up *Upstream, kind, pkg, ver string, vd verdict, data []byte) {
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.Header().Set("Content-Length", strconv.Itoa(buf.body.Len()))
 	if r.Method == http.MethodHead {
-		kind = "metadata"
-		w.WriteHeader(http.StatusOK)
-	} else {
-		n, err := w.Write(data)
-		if err == nil && n != len(data) {
-			err = io.ErrShortWrite
-		}
-		if err != nil {
-			vd.Served = false
-			vd.Reason = fmt.Sprintf("write to client failed after %d of %d bytes: %v", n, len(data), err)
-		}
+		g.record(r, up, "metadata", pkg, ver, vd)
+		return
 	}
-	g.record(r, up, kind, pkg, ver, vd)
+	n, err := w.Write(buf.body.Bytes())
+	if err == nil && n != buf.body.Len() {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		failed(fmt.Sprintf("write to client failed after %d of %d bytes: %v", n, buf.body.Len(), err))
+		return
+	}
+	g.record(r, up, "artifact", pkg, ver, vd)
 }
 
 var (

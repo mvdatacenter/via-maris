@@ -592,10 +592,11 @@ func TestTerraformRecordsOnlyCompleteResponses(t *testing.T) {
 
 func TestTerraformMetadataEncodingFailure(t *testing.T) {
 	env := terraformEnv(t, http.NotFoundHandler(), "linux_amd64")
-	res := httptest.NewRecorder()
+	data := "{\"versions\":{}}\n"
+	res := interruptedWriter{httptest.NewRecorder(), len(data), io.ErrClosedPipe}
 	req := httptest.NewRequest(http.MethodGet, providerPath+"index.json", nil)
-	env.g.sendTerraform(res, req, &env.g.cfg.Upstreams[0], providerAddress, "", verdict{Served: true}, map[string]any{"versions": make(chan int)})
-	if rec := env.lastRecord(); res.Code != 500 || rec.Served || rec.Kind != "metadata" || !strings.Contains(rec.Reason, "cannot encode") {
-		t.Errorf("invalid metadata: %d %+v", res.Code, rec)
+	env.g.sendTerraform(res, req, &env.g.cfg.Upstreams[0], providerAddress, "", verdict{Served: true}, terraformMetadata{Versions: map[string]struct{}{}})
+	if rec := env.lastRecord(); rec.Served || rec.Kind != "metadata" || !strings.Contains(rec.Reason, io.ErrClosedPipe.Error()) {
+		t.Errorf("encoder write failure: %+v", rec)
 	}
 }

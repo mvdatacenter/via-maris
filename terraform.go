@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -78,6 +81,11 @@ func (u *Upstream) validateTerraform() error {
 type terraformArchive struct {
 	URL    string   `json:"url"`
 	Hashes []string `json:"hashes"`
+}
+
+type terraformMetadata struct {
+	Versions map[string]struct{}         `json:"versions,omitzero"`
+	Archives map[string]terraformArchive `json:"archives,omitzero"`
 }
 
 func (p TerraformRelease) indexDates(ix *goIndex) (time.Time, bool) {
@@ -155,7 +163,7 @@ func (g *gateway) terraform(w http.ResponseWriter, r *http.Request, up *Upstream
 		for _, a := range p.Archives {
 			archives[a.Name] = terraformArchive{p.archiveURL(a), []string{"zh:" + a.SHA256}}
 		}
-		g.sendTerraform(w, r, up, p.Module, p.ModuleVersion, vd, map[string]any{"archives": archives})
+		g.sendTerraform(w, r, up, p.Module, p.ModuleVersion, vd, terraformMetadata{Archives: archives})
 		return
 	}
 	g.record(r, up, "missing", address, "", verdict{Reason: "no matching Terraform release or platform"})
@@ -192,17 +200,20 @@ func (g *gateway) terraformIndex(w http.ResponseWriter, r *http.Request, up *Ups
 		return
 	}
 	vd := verdict{Served: true, Reason: fmt.Sprintf("%d of %d versions refused", total-len(versions), total)}
-	g.sendTerraform(w, r, up, address, "", vd, map[string]any{"versions": versions})
+	g.sendTerraform(w, r, up, address, "", vd, terraformMetadata{Versions: versions})
 }
 
-func (g *gateway) sendTerraform(w http.ResponseWriter, r *http.Request, up *Upstream, pkg, ver string, vd verdict, response map[string]any) {
-	data, err := json.Marshal(response)
-	if err != nil {
-		vd.Served, vd.Reason = false, "cannot encode Terraform metadata: "+err.Error()
-		g.record(r, up, "metadata", pkg, ver, vd)
-		http.Error(w, vd.Reason, http.StatusInternalServerError)
-		return
-	}
+func (g *gateway) sendTerraform(w http.ResponseWriter, r *http.Request, up *Upstream, pkg, ver string, vd verdict, response terraformMetadata) {
 	w.Header().Set("Content-Type", "application/json")
-	g.sendChecked(w, r, up, "metadata", pkg, ver, vd, data)
+	dst := io.MultiWriter(w)
+	var head bytes.Buffer
+	if r.Method == http.MethodHead {
+		dst = &head
+	}
+	if err := json.NewEncoder(dst).Encode(response); err != nil {
+		vd.Served, vd.Reason = false, "write Terraform metadata to client: "+err.Error()
+	} else if r.Method == http.MethodHead {
+		w.Header().Set("Content-Length", strconv.Itoa(head.Len()))
+	}
+	g.record(r, up, "metadata", pkg, ver, vd)
 }
