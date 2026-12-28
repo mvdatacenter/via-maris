@@ -106,8 +106,16 @@ func (ix *goIndex) read(ctx context.Context) error {
 // readRange returns the newest timestamp read even on an error, so a caller
 // can go on from there.
 func (ix *goIndex) readRange(ctx context.Context, from, until time.Time) (time.Time, error) {
+	if ix.maxAge > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, ix.maxAge)
+		defer cancel()
+	}
 	last := from
 	for {
+		if err := ctx.Err(); err != nil {
+			return last, err
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/index?limit=%d&since=%s", ix.base, indexPage, url.QueryEscape(last.UTC().Format(time.RFC3339Nano))), nil)
 		if err != nil {
 			return last, err
@@ -120,35 +128,51 @@ func (ix *goIndex) readRange(ctx context.Context, from, until time.Time) (time.T
 			resp.Body.Close()
 			return last, fmt.Errorf("GET %s: %s", req.URL, resp.Status)
 		}
-		n := 0
+		type entry struct {
+			Path, Version string
+			Timestamp     time.Time
+		}
+		var page []entry
 		pageLast := last
 		sc := bufio.NewScanner(resp.Body)
-		ix.mu.Lock()
 		for sc.Scan() {
-			var e struct {
-				Path, Version string
-				Timestamp     time.Time
+			var e entry
+			if len(page) == indexPage || json.Unmarshal(sc.Bytes(), &e) != nil || e.Path == "" || e.Version == "" || e.Timestamp.IsZero() {
+				resp.Body.Close()
+				return last, errors.New("invalid Go index page")
 			}
-			if json.Unmarshal(sc.Bytes(), &e) != nil {
-				continue
+			if e.Timestamp.Before(last) {
+				resp.Body.Close()
+				return last, errors.New("Go index returned a timestamp before cursor")
 			}
-			n++
-			k := e.Path + "@" + e.Version
-			if t, ok := ix.seen[k]; (!ok || e.Timestamp.Before(t)) && (ix.want == nil || ix.want[k]) {
-				ix.seen[k] = e.Timestamp
-			}
+			page = append(page, e)
 			if e.Timestamp.After(pageLast) {
 				pageLast = e.Timestamp
 			}
 		}
-		ix.mu.Unlock()
-		err = sc.Err()
 		resp.Body.Close()
-		if err != nil {
+		if err := sc.Err(); err != nil {
 			return last, err
 		}
+		if err := ctx.Err(); err != nil {
+			return last, err
+		}
+		if pageLast.After(time.Now()) {
+			return last, errors.New("Go index returned a future timestamp")
+		}
+		if len(page) == indexPage && !pageLast.After(last) {
+			return last, errors.New("Go index page did not advance")
+		}
+		ix.mu.Lock()
+		for _, e := range page {
+			k := e.Path + "@" + e.Version
+			if t, ok := ix.seen[k]; (!ok || e.Timestamp.Before(t)) && (ix.want == nil || ix.want[k]) {
+				ix.seen[k] = e.Timestamp
+			}
+		}
+		ix.mu.Unlock()
 		last = pageLast
-		if n < indexPage || (!until.IsZero() && !last.Before(until)) {
+		if len(page) < indexPage || (!until.IsZero() && !last.Before(until)) {
 			return last, nil
 		}
 	}
@@ -371,8 +395,19 @@ func (g *gateway) goPublished(ctx context.Context, up *Upstream, ix *goIndex, mo
 	return time.Time{}, false, fmt.Errorf("cached-only answered %s", resp.Status)
 }
 
+func (g *gateway) goUnavailable(ix *goIndex) string {
+	if why := ix.notReady(); why != "" {
+		return why
+	}
+	return g.advisoriesUnusable("Go")
+}
+
 func (g *gateway) gomod(w http.ResponseWriter, r *http.Request, up *Upstream, ix *goIndex) {
 	rest := strings.TrimPrefix(r.URL.Path, "/"+up.Name+"/")
+	if sub, ok := strings.CutPrefix(rest, "terraform/"); ok && len(up.Terraform) != 0 {
+		g.terraform(w, r, up, ix, sub)
+		return
+	}
 	if sub, ok := strings.CutPrefix(rest, "sumdb/"); ok {
 		// The go command names the database by host alone.
 		host, p, _ := strings.Cut(sub, "/")
@@ -393,16 +428,8 @@ func (g *gateway) gomod(w http.ResponseWriter, r *http.Request, up *Upstream, ix
 		http.NotFound(w, r)
 		return
 	}
-	if why := ix.notReady(); why != "" {
-		vd := verdict{Served: false, Reason: why}
-		g.record(r, up, "metadata", mod, "", vd)
-		http.Error(w, refusal(mod, "*", vd), http.StatusServiceUnavailable)
-		return
-	}
-	if why := g.advisoriesUnusable(up.Ecosystem); why != "" {
-		// Advisory data that is missing or stale refuses the listings too,
-		// rather than leaving them empty with no reason.
-		vd := verdict{Served: false, Reason: why}
+	if why := g.goUnavailable(ix); why != "" {
+		vd := verdict{Reason: why}
 		g.record(r, up, "metadata", mod, "", vd)
 		http.Error(w, refusal(mod, "*", vd), http.StatusServiceUnavailable)
 		return

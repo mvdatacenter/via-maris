@@ -48,6 +48,7 @@ With the gateway at `http://via-maris:8480` and the upstream names from the exam
 | npm | `registry=http://via-maris:8480/npm/` |
 | pip, uv | `index-url = http://via-maris:8480/pypi/simple/` |
 | go | `GOPROXY=http://via-maris:8480/go` (the go command reaches the checksum database through the same proxy) |
+| Terraform | [Set a network mirror](#terraform-provider-network-mirror) at the HTTPS URL for `/go/terraform/` |
 | Maven, Gradle | `http://via-maris:8480/central` as the repository URL |
 | apt | `deb http://via-maris:8480/apt/ubuntu <suite> main` |
 | files | `http://via-maris:8480/files/<pinned name>` |
@@ -55,8 +56,37 @@ With the gateway at `http://via-maris:8480` and the upstream names from the exam
 The checks differ by front end:
 
 - **npm, PyPI, Go and Maven** are checked one version at a time.
+- **Terraform** lists configured releases that pass their Go module's check and verifies the digest of each platform archive.
 - **apt** is served from a dated archive snapshot taken one hold back.
 - **files** serves only names that are pinned to a SHA-256 digest.
+
+## Terraform provider network mirror
+
+Add a `terraform` list to a Go upstream. Each entry pairs one provider release with the Go module that built it. The [example configuration](../config.example.json) takes the provider's `module` from [its go.mod](https://github.com/hashicorp/terraform-provider-random/blob/v3.7.2/go.mod), `version` and `published` from [its release](https://github.com/hashicorp/terraform-provider-random/releases/tag/v3.7.2) and the Linux archive's `sha256` from [the publisher's checksums](https://releases.hashicorp.com/terraform-provider-random/3.7.2/terraform-provider-random_3.7.2_SHA256SUMS).
+
+- Use the full `hostname/namespace/type` as `address` and an RFC 3339 publication time as `published`. For `version`, use `major.minor.patch` with an optional prerelease suffix.
+- Set `moduleVersion` to the matching Go version, including the leading `v` and any [legacy `+incompatible` suffix](https://go.dev/ref/mod#incompatible-versions). For example, a provider at `2.0.0` can have Go version `v2.0.0+incompatible`.
+- Give each entry one or more `archives`. Each has a unique `name` such as `linux_amd64`, a download `url` and a lower-case hex `sha256`. Build the URL from the HTTP or HTTPS scheme, host, optional port and archive path alone. Leave `allowWebProxy` false for provider archives. The web proxy refuses the registry and archive hosts.
+
+Expose `/<upstream>/terraform/` on the main listener through a trusted HTTPS reverse proxy. Point Terraform's CLI configuration (`~/.terraformrc` or `TF_CLI_CONFIG_FILE`) at that [network mirror](https://developer.hashicorp.com/terraform/internals/provider-network-mirror-protocol). Keep the trailing slash and use `network_mirror` as the sole installation method. For the example Go upstream, use
+
+```hcl
+provider_installation {
+  network_mirror {
+    url = "https://mirror.example.org/go/terraform/"
+  }
+}
+```
+
+Run `terraform init` with the original provider addresses. The mirror checks the Go advisory list and hold for the version index, the platform list and each ZIP request. If the Go index window lacks either the plain tag or its `+incompatible` form, the mirror refreshes the index. The hold starts at the latest of the configured publication time and the first appearance of each form in that window.
+
+The archive URL stays on the mirror. Terraform gets a `zh:` checksum and the gateway verifies the entire ZIP before it sends any bytes. The gateway records downloads under the Go module and version so the re-check can track their use.
+
+Provider ZIPs and other pinned files fetched on request share the [1 GiB file limit](../files.go) across active downloads. A larger file returns 403. If other downloads leave too little room, the gateway returns 503.
+
+Terraform can report that a provider is missing when every version was refused. To see the reason, append `<address>/<version>.json` to the mirror URL. For the example release, read `https://mirror.example.org/go/terraform/registry.terraform.io/hashicorp/random/3.7.2.json`. A policy refusal returns 409 and an unknown release returns 404. A failed index refresh, stale index or stale advisory export returns 503. The Go upstream's `indexMaxAge` limits the time for the entire refresh. The gateway also logs each refusal.
+
+Run `VIA_MARIS_TERRAFORM=/path/to/terraform go test -run '^TestTerraformInit$' .` to exercise a fresh install, a locked install and a refusal against a local HTTPS mirror. On macOS and Windows, use Terraform built with [Go 1.27 or later](https://pkg.go.dev/crypto/x509#SystemCertPool) so the CLI trusts the test certificate through `SSL_CERT_FILE`.
 
 ## apt by its own names
 

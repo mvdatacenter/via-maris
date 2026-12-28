@@ -96,6 +96,18 @@ func loadRefusedSet(gatewayPath, unfrontedPath string) (map[string]string, error
 	}
 	for _, up := range gw.Upstreams {
 		why := "via-maris upstream " + up.Name
+		if err := up.validateTerraform(); err != nil {
+			return nil, fmt.Errorf("%s: upstream %s: %w", gatewayPath, up.Name, err)
+		}
+		for _, release := range up.Terraform {
+			host, _, _ := strings.Cut(release.Address, "/")
+			put(host, why)
+			for _, archive := range release.Archives {
+				if err := putURL(archive.URL, release.Address, why); err != nil {
+					return nil, err
+				}
+			}
+		}
 		for field, raw := range map[string]string{"url": up.URL, "files": up.Files, "index": up.Index, "sumdb": up.SumDB} {
 			if err := putURL(raw, "upstream "+up.Name+" "+field, why); err != nil {
 				return nil, err

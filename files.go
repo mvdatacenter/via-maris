@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -39,41 +40,99 @@ func (g *gateway) pinned(w http.ResponseWriter, r *http.Request, up *Upstream) {
 		h.serve(w, r, f)
 		return
 	}
-	digest := "sha256:" + f.SHA256
-	resp, err := g.fetch(r.Context(), f.URL, "")
+	g.servePin(w, r, up, f, name, "sha256:"+f.SHA256, verdict{Served: true})
+}
+
+type pinBuffer struct {
+	g    *gateway
+	body bytes.Buffer
+}
+
+var (
+	errPinTooLarge = errors.New("pinned file exceeds the size limit")
+	errPinBusy     = errors.New("other downloads are using the pinned file buffer")
+)
+
+func (b *pinBuffer) Write(p []byte) (int, error) {
+	n := int64(len(p))
+	if int64(b.body.Len())+n > b.g.pinLimit {
+		return 0, errPinTooLarge
+	}
+	for {
+		used := b.g.pinBytes.Load()
+		if n > b.g.pinLimit-used {
+			return 0, errPinBusy
+		}
+		if b.g.pinBytes.CompareAndSwap(used, used+n) {
+			return b.body.Write(p)
+		}
+	}
+}
+
+func (g *gateway) servePin(w http.ResponseWriter, r *http.Request, up *Upstream, f *PinnedFile, pkg, ver string, vd verdict) {
+	failed := func(reason string) {
+		g.record(r, up, "artifact", pkg, ver, verdict{Reason: reason, Published: vd.Published})
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), heldFetchTimeout)
+	defer cancel()
+	resp, err := g.fetch(ctx, f.URL, "")
 	if err != nil {
+		failed("the pinned file could not be fetched")
 		upstreamError(w, err)
 		return
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		upstreamStatus(w, resp.StatusCode, name)
+		failed(fmt.Sprintf("the upstream answered %d", resp.StatusCode))
+		if resp.StatusCode < http.StatusBadRequest {
+			http.Error(w, fmt.Sprintf("via-maris: unexpected status %d for %s", resp.StatusCode, pkg), http.StatusBadGateway)
+			return
+		}
+		upstreamStatus(w, resp.StatusCode, pkg)
 		return
 	}
-	var body bytes.Buffer
+	buf := pinBuffer{g: g}
+	defer func() { g.pinBytes.Add(-int64(buf.body.Len())) }()
 	sum := sha256.New()
-	n, err := io.Copy(io.MultiWriter(&body, sum), io.LimitReader(resp.Body, maxPinnedBytes+1))
-	if err != nil {
+	if resp.ContentLength > g.pinLimit {
+		err = errPinTooLarge
+	} else {
+		_, err = io.Copy(io.MultiWriter(&buf, sum), resp.Body)
+	}
+	switch {
+	case errors.Is(err, errPinTooLarge):
+		vd.Served, vd.Reason = false, fmt.Sprintf("the file is larger than %d bytes", g.pinLimit)
+	case errors.Is(err, errPinBusy):
+		failed(err.Error())
+		http.Error(w, "via-maris: "+err.Error(), http.StatusServiceUnavailable)
+		return
+	case err != nil:
+		failed("the pinned file could not be read")
 		upstreamError(w, err)
 		return
+	case hex.EncodeToString(sum.Sum(nil)) != f.SHA256:
+		vd.Served, vd.Reason = false, fmt.Sprintf("its bytes hash to sha256:%x, not the pinned sha256:%s", sum.Sum(nil), f.SHA256)
 	}
-	var vd verdict
-	switch got := hex.EncodeToString(sum.Sum(nil)); {
-	case n > maxPinnedBytes:
-		vd = verdict{Served: false, Reason: fmt.Sprintf("the file is larger than %d bytes", maxPinnedBytes)}
-	case got != f.SHA256:
-		vd = verdict{Served: false, Reason: fmt.Sprintf("its bytes hash to sha256:%s, not the pinned %s", got, digest)}
-	default:
-		vd = verdict{Served: true}
-	}
-	g.record(r, up, "artifact", name, digest, vd)
 	if !vd.Served {
-		refuse(w, fmt.Sprintf("via-maris refused %s: %s", name, vd.Reason), false)
+		g.record(r, up, "artifact", pkg, ver, vd)
+		refuse(w, fmt.Sprintf("via-maris refused %s: %s", pkg, vd.Reason), false)
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Length", strconv.Itoa(body.Len()))
-	w.Write(body.Bytes())
+	w.Header().Set("Content-Length", strconv.Itoa(buf.body.Len()))
+	if r.Method == http.MethodHead {
+		g.record(r, up, "metadata", pkg, ver, vd)
+		return
+	}
+	n, err := w.Write(buf.body.Bytes())
+	if err == nil && n != buf.body.Len() {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		failed(fmt.Sprintf("write to client failed after %d of %d bytes: %v", n, buf.body.Len(), err))
+		return
+	}
+	g.record(r, up, "artifact", pkg, ver, vd)
 }
 
 var (
